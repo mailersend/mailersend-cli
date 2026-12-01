@@ -65,16 +65,16 @@ pub struct SendArgs {
     #[arg(long, default_value = "")]
     from_name: String,
     /// recipient, "email" or "Name <email>"; repeat or comma-separate, max 50 (required)
-    #[arg(long, value_delimiter = ',')]
+    #[arg(long)]
     to: Vec<String>,
     /// recipient name when a single --to has none
     #[arg(long, default_value = "")]
     to_name: String,
-    /// CC recipient, "email" or "Name <email>"; max 10
-    #[arg(long, value_delimiter = ',')]
+    /// CC recipient, "email" or "Name <email>"; repeat or comma-separate, max 10
+    #[arg(long)]
     cc: Vec<String>,
-    /// BCC recipient, "email" or "Name <email>"; max 10
-    #[arg(long, value_delimiter = ',')]
+    /// BCC recipient, "email" or "Name <email>"; repeat or comma-separate, max 10
+    #[arg(long)]
     bcc: Vec<String>,
     /// reply-to address, "email" or "Name <email>"
     #[arg(long, default_value = "")]
@@ -229,12 +229,37 @@ fn address(email: &str, name: &str) -> Value {
     v
 }
 
+/// Splits on commas outside double quotes and angle brackets, so
+/// `"Doe, J" <j@x.com>,b@x.com` is two addresses. Clap's value_delimiter
+/// would split inside the quoted name.
+fn split_addresses(s: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut cur = String::new();
+    let (mut quoted, mut angle) = (false, false);
+    for c in s.chars() {
+        match c {
+            '"' => quoted = !quoted,
+            '<' if !quoted => angle = true,
+            '>' if !quoted => angle = false,
+            ',' if !quoted && !angle => {
+                parts.push(std::mem::take(&mut cur));
+                continue;
+            }
+            _ => {}
+        }
+        cur.push(c);
+    }
+    parts.push(cur);
+    parts
+}
+
 fn addresses(values: &[String], flag: &str, max: usize) -> Result<Vec<Value>> {
     let list: Vec<Value> = values
         .iter()
+        .flat_map(|v| split_addresses(v))
         .filter(|v| !v.trim().is_empty())
         .map(|v| {
-            let (email, name) = parse_address(v);
+            let (email, name) = parse_address(&v);
             address(&email, &name)
         })
         .collect();
@@ -537,6 +562,18 @@ mod tests {
             ("a@x.com".into(), String::new())
         );
 
+        assert_eq!(
+            addresses(&[r#""Doe, J" <j@x.com>,b@x.com"#.to_string()], "to", MAX_TO).unwrap(),
+            vec![
+                json!({"email": "j@x.com", "name": "Doe, J"}),
+                json!({"email": "b@x.com"})
+            ]
+        );
+        assert_eq!(
+            split_addresses("a@x.com, B <b@x.com>"),
+            vec!["a@x.com", " B <b@x.com>"]
+        );
+
         let eleven: Vec<String> = (0..11).map(|i| format!("c{i}@x.com")).collect();
         assert!(addresses(&eleven, "cc", MAX_CC).is_err());
         let fifty: Vec<String> = (0..50).map(|i| format!("t{i}@x.com")).collect();
@@ -711,14 +748,18 @@ mod tests {
         let t = T::try_parse_from([
             "send",
             "--to",
-            "a@x.com,B <b@x.com>",
+            "a@x.com,\"Doe, B\" <b@x.com>",
+            "--to",
+            "c@x.com",
             "--track-opens=false",
             "--track-clicks",
         ])
         .unwrap();
         assert_eq!(t.a.track_opens, Some(false));
         assert_eq!(t.a.track_clicks, Some(true));
-        assert_eq!(t.a.to.len(), 2);
+        let to = addresses(&t.a.to, "to", MAX_TO).unwrap();
+        assert_eq!(to.len(), 3);
+        assert_eq!(to[1], json!({"email": "b@x.com", "name": "Doe, B"}));
 
         assert!(T::try_parse_from(["send", "--json-file", "b.json", "--to", "a@x.com"]).is_err());
         assert!(T::try_parse_from(["send", "--json-file", "b.json"]).is_ok());
