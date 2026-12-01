@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{bail, Result};
 use clap::{Args, Subcommand};
 use serde_json::{json, Value};
 
@@ -411,17 +411,36 @@ fn upgrade(ctx: &Ctx, client: &Client, ids: Vec<String>, all: bool, dry_run: boo
         return Ok(());
     }
 
+    // An upgrade can't be undone, so a failure must not hide the ones that
+    // already went through: keep going and report both lists.
     let mut done = Vec::new();
+    let mut failed = Vec::new();
     for w in &targets {
         let id = jstr(w, "id");
-        client.put(&format!("/webhooks/{id}"), &json!({ "version": 2 }))?;
-        if !ctx.json {
-            output::success(&format!("Webhook {id} upgraded to version 2."));
+        match client.put(&format!("/webhooks/{id}"), &json!({ "version": 2 })) {
+            Ok(_) => {
+                if !ctx.json {
+                    output::success(&format!("Webhook {id} upgraded to version 2."));
+                }
+                done.push(id);
+            }
+            Err(e) => {
+                if !ctx.json {
+                    output::error(&format!("Webhook {id} not upgraded: {e}"));
+                }
+                failed.push(json!({ "id": id, "error": e.to_string() }));
+            }
         }
-        done.push(id);
     }
     if ctx.json {
-        return output::json(&json!({ "upgraded": done }));
+        output::json(&json!({ "upgraded": done, "failed": failed }))?;
+    }
+    if !failed.is_empty() {
+        bail!(
+            "{} of {} webhooks not upgraded",
+            failed.len(),
+            done.len() + failed.len()
+        );
     }
     Ok(())
 }
@@ -739,5 +758,34 @@ mod tests {
         let reqs = mock.finish();
         assert_eq!(reqs.len(), 2, "both pages read: {reqs:?}");
         assert_eq!(reqs[1].query_values("page"), vec!["2"]);
+    }
+
+    #[test]
+    fn upgrade_keeps_going_and_reports_failures() {
+        let mock = crate::testutil::Mock::scripted(|cap| {
+            if cap.method == "PUT" && cap.path() == "/webhooks/bad" {
+                crate::testutil::Reply::status(422, json!({"message": "invalid"}))
+            } else {
+                crate::testutil::Reply::json(json!({"data": {}}))
+            }
+        });
+
+        let err = upgrade(
+            &crate::testutil::ctx(true),
+            &mock.client,
+            vec!["a".into(), "bad".into(), "c".into()],
+            false,
+            false,
+        )
+        .unwrap_err();
+
+        let puts: Vec<String> = mock
+            .finish()
+            .into_iter()
+            .filter(|r| r.method == "PUT")
+            .map(|r| r.path().to_string())
+            .collect();
+        assert_eq!(puts, vec!["/webhooks/a", "/webhooks/bad", "/webhooks/c"]);
+        assert!(err.to_string().contains("1 of 3"), "got {err}");
     }
 }
