@@ -177,15 +177,25 @@ fn list(ctx: &Ctx, client: &Client, domain: &str, limit: u64, version: Option<i6
     let domain = prompt::require_arg(domain, "domain", "Domain name or ID")?;
     let domain_id = resolve_domain_id(client, &domain)?;
 
-    let mut query = vec![("domain_id", domain_id)];
-    if limit > 0 {
-        query.push(("limit", limit.to_string()));
-    }
-    let body = client.get_with("/webhooks", &query)?;
-    let mut data = list_data(&body);
-    if let (Some(v), Some(items)) = (version, data.as_array_mut()) {
-        items.retain(|w| w.get("version").and_then(Value::as_i64) == Some(v));
-    }
+    let data = match version {
+        // The filter is local, so every page is read before it and --limit after it.
+        Some(v) => {
+            let mut items =
+                api::fetch_all_paged(client, "/webhooks", &[("domain_id", domain_id)], 0)?;
+            items.retain(|w| w.get("version").and_then(Value::as_i64) == Some(v));
+            if limit > 0 {
+                items.truncate(limit as usize);
+            }
+            Value::Array(items)
+        }
+        None => {
+            let mut query = vec![("domain_id", domain_id)];
+            if limit > 0 {
+                query.push(("limit", limit.to_string()));
+            }
+            list_data(&client.get_with("/webhooks", &query)?)
+        }
+    };
 
     if ctx.json {
         return output::json(&data);
@@ -700,5 +710,34 @@ mod tests {
         assert!(T::try_parse_from(["webhook", "update", "wh-1", "--version", "1"]).is_err());
         assert!(T::try_parse_from(["webhook", "update", "wh-1", "--version", "2"]).is_ok());
         assert!(T::try_parse_from(["webhook", "create", "--version", "1"]).is_err());
+    }
+
+    #[test]
+    fn list_version_filter_reads_every_page_then_limits() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let c = calls.clone();
+        let mock = crate::testutil::Mock::start(move |_| {
+            if c.fetch_add(1, Ordering::SeqCst) == 0 {
+                json!({"data": [{"id": "a", "version": 2}, {"id": "b", "version": 1}],
+                       "links": {"next": "page2"}})
+            } else {
+                json!({"data": [{"id": "c", "version": 1}, {"id": "d", "version": 1}],
+                       "links": {"next": null}})
+            }
+        });
+
+        list(
+            &crate::testutil::ctx(true),
+            &mock.client,
+            "dom-1",
+            2,
+            Some(1),
+        )
+        .unwrap();
+
+        let reqs = mock.finish();
+        assert_eq!(reqs.len(), 2, "both pages read: {reqs:?}");
+        assert_eq!(reqs[1].query_values("page"), vec!["2"]);
     }
 }
