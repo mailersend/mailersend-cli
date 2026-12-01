@@ -21,3 +21,4 @@ pub mod token;
 pub mod user;
 pub mod verification;
 pub mod webhook;
+pub mod whatsapp;

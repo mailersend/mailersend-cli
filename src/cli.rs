@@ -109,6 +109,8 @@ enum Command {
     Bulkemail(commands::bulkemail::Cmd),
     /// Manage SMS
     Sms(commands::sms::Cmd),
+    /// Send WhatsApp templates and read WhatsApp data
+    Whatsapp(commands::whatsapp::Cmd),
     /// Generate shell completion scripts
     Completion {
         /// shell to generate completions for
@@ -162,6 +164,7 @@ pub fn run() -> i32 {
         Command::BlocklistMonitor(cmd) => commands::blocklist_monitor::run(&ctx, cmd),
         Command::Bulkemail(cmd) => commands::bulkemail::run(&ctx, cmd),
         Command::Sms(cmd) => commands::sms::run(&ctx, cmd),
+        Command::Whatsapp(cmd) => commands::whatsapp::run(&ctx, cmd),
         Command::Completion { shell } => {
             let mut cmd = Root::command();
             clap_complete::generate(shell, &mut cmd, "mailersend", &mut std::io::stdout());
