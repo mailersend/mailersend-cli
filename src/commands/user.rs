@@ -185,7 +185,13 @@ fn get(ctx: &Ctx, id: &str) -> Result<()> {
         return output::json(&body);
     }
 
-    output::table(&["FIELD", "VALUE"], &invite_rows(&body));
+    let d = &body["data"];
+    let rows = vec![
+        vec!["ID".to_string(), jstr(d, "id")],
+        vec!["Email".to_string(), jstr(d, "email")],
+        vec!["Role".to_string(), jstr(d, "role")],
+    ];
+    output::table(&["FIELD", "VALUE"], &rows);
     Ok(())
 }
 
@@ -287,13 +293,7 @@ fn invite_get(ctx: &Ctx, id: &str) -> Result<()> {
         return output::json(&body);
     }
 
-    let d = &body["data"];
-    let rows = vec![
-        vec!["ID".to_string(), jstr(d, "id")],
-        vec!["Email".to_string(), jstr(d, "email")],
-        vec!["Role".to_string(), jstr(d, "role")],
-    ];
-    output::table(&["FIELD", "VALUE"], &rows);
+    output::table(&["FIELD", "VALUE"], &invite_rows(&body));
     Ok(())
 }
 
