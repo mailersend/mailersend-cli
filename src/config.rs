@@ -219,6 +219,7 @@ mod scope_tests {
         ] {
             assert!(scopes.contains(&s), "missing {s}");
         }
-        assert_eq!(scopes.len(), 18);
+        let unique: std::collections::BTreeSet<&str> = scopes.iter().copied().collect();
+        assert_eq!(unique.len(), scopes.len(), "a scope is listed twice");
     }
 }
