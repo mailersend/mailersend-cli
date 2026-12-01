@@ -3,7 +3,8 @@ use std::io::IsTerminal;
 use anyhow::{bail, Result};
 
 pub fn is_interactive() -> bool {
-    std::io::stdin().is_terminal()
+    // Tests must never block on a prompt, even when run from a terminal.
+    !cfg!(test) && std::io::stdin().is_terminal()
 }
 
 pub fn input(label: &str, placeholder: &str) -> Result<String> {

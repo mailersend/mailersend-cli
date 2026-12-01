@@ -160,3 +160,47 @@ fn remove(name: &str) -> Result<()> {
     output::success(&format!("Profile {name:?} removed."));
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil::with_config_dir;
+
+    #[test]
+    fn add_switch_remove_update_the_config_file() {
+        with_config_dir(|| {
+            add("work", "mlsn_work".into()).unwrap();
+            add("personal", "mlsn_personal".into()).unwrap();
+
+            let cfg = config::load().unwrap();
+            assert_eq!(
+                cfg.active_profile, "work",
+                "the first profile becomes active"
+            );
+            assert_eq!(
+                cfg.profiles["personal"].api_token.as_deref(),
+                Some("mlsn_personal")
+            );
+
+            switch("personal").unwrap();
+            assert_eq!(config::load().unwrap().active_profile, "personal");
+            assert!(switch("missing").is_err());
+
+            remove("personal").unwrap();
+            let cfg = config::load().unwrap();
+            assert!(!cfg.profiles.contains_key("personal"));
+            assert_eq!(
+                cfg.active_profile, "work",
+                "active falls back to what is left"
+            );
+        });
+    }
+
+    #[test]
+    fn add_without_token_fails() {
+        with_config_dir(|| {
+            let err = add("work", String::new()).unwrap_err();
+            assert!(err.to_string().contains("--token"));
+        });
+    }
+}
