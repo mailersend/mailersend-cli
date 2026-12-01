@@ -27,9 +27,19 @@ enum Sub {
         /// recipient phone numbers (required)
         #[arg(long, value_delimiter = ',')]
         to: Option<Vec<String>>,
-        /// message text (required)
+        /// message text (required), may use {{ var }} placeholders
         #[arg(long, default_value = "")]
         text: String,
+        /// personalization variable KEY=VALUE for every recipient; repeat
+        #[arg(
+            long,
+            value_name = "KEY=VALUE",
+            conflicts_with = "personalization_file"
+        )]
+        var: Vec<String>,
+        /// JSON file with the personalization array, for values per number
+        #[arg(long)]
+        personalization_file: Option<String>,
     },
     /// Manage SMS messages
     Message {
@@ -300,7 +310,34 @@ enum WebhookSub {
 pub fn run(ctx: &Ctx, cmd: Cmd) -> Result<()> {
     let client = ctx.client()?;
     match cmd.command {
-        Sub::Send { from, to, text } => send(ctx, &client, &from, to, &text),
+        Sub::Send {
+            from,
+            to,
+            text,
+            var,
+            personalization_file,
+        } => {
+            let from = prompt::require_arg(&from, "from", "Sender phone number")?;
+            let to = prompt::require_slice_arg(
+                &to.unwrap_or_default(),
+                "to",
+                "Recipient phone numbers",
+            )?;
+            let text = prompt::require_arg(&text, "text", "Message text")?;
+            let personalization =
+                match personalization_file {
+                    Some(path) => {
+                        let raw = std::fs::read_to_string(&path)
+                            .map_err(|e| anyhow::anyhow!("failed to read {path}: {e}"))?;
+                        Some(serde_json::from_str(&raw).map_err(|e| {
+                            anyhow::anyhow!("personalization file is not JSON: {e}")
+                        })?)
+                    }
+                    None => None,
+                };
+            let body = send_body(&from, &to, &text, &var, personalization)?;
+            send(ctx, &client, &body)
+        }
         Sub::Message { command } => match command {
             MessageSub::List { limit } => message_list(ctx, &client, limit),
             MessageSub::Get { id } => message_get(ctx, &client, &id),
@@ -434,19 +471,69 @@ fn fmt_time(s: &str) -> String {
         .unwrap_or_else(|_| s.to_string())
 }
 
-fn send(ctx: &Ctx, client: &Client, from: &str, to: Option<Vec<String>>, text: &str) -> Result<()> {
-    let from = prompt::require_arg(from, "from", "Sender phone number")?;
-    let to = prompt::require_slice_arg(&to.unwrap_or_default(), "to", "Recipient phone numbers")?;
-    let text = prompt::require_arg(text, "text", "Message text")?;
+fn send_body(
+    from: &str,
+    to: &[String],
+    text: &str,
+    vars: &[String],
+    personalization: Option<Value>,
+) -> Result<Value> {
+    let mut body = json!({ "from": from, "to": to, "text": text });
+    if let Some(p) = personalization {
+        if !p.is_array() {
+            bail!("the personalization file must hold a JSON array");
+        }
+        body["personalization"] = p;
+    } else if !vars.is_empty() {
+        let mut data = serde_json::Map::new();
+        for v in vars {
+            let Some((key, value)) = v.split_once('=').filter(|(k, _)| !k.trim().is_empty()) else {
+                bail!("--var {v:?}: use KEY=VALUE");
+            };
+            if key.contains('.') {
+                bail!("--var key {key:?} cannot contain a dot");
+            }
+            data.insert(key.trim().to_string(), json!(value));
+        }
+        let per: Vec<Value> = to
+            .iter()
+            .map(|n| json!({ "phone_number": n, "data": data }))
+            .collect();
+        body["personalization"] = json!(per);
+    }
+    Ok(body)
+}
 
-    let body = json!({ "from": from, "to": to, "text": text });
-    client.post("/sms", &body)?;
+fn send(ctx: &Ctx, client: &Client, body: &Value) -> Result<()> {
+    let resp = client.request_full("POST", "/sms", &[], Some(body))?;
+    let id = resp
+        .header("x-sms-message-id")
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let paused = resp
+        .header("x-sms-send-paused")
+        .is_some_and(|v| v.eq_ignore_ascii_case("true"));
 
     if ctx.json {
-        return output::json(&json!({ "status": "sent" }));
+        let mut out = json!({ "status": "sent" });
+        if let Some(id) = &id {
+            out["message_id"] = json!(id);
+        }
+        if paused {
+            out["send_paused"] = json!(true);
+        }
+        return output::json(&out);
     }
 
-    output::success("SMS sent successfully.");
+    match &id {
+        Some(id) => output::success(&format!("SMS queued successfully. Message ID: {id}")),
+        None => output::success("SMS queued successfully."),
+    }
+    if paused {
+        output::warn(
+            "SMS sending is paused. The message is queued and goes out once sending resumes.",
+        );
+    }
     Ok(())
 }
 
@@ -1239,5 +1326,56 @@ mod tests {
         assert_eq!(cap.method, "PUT");
         assert_eq!(cap.url, "/sms-recipients/rec-1?status=opt_out");
         assert!(cap.body.is_empty(), "expected no body, got {}", cap.body);
+    }
+
+    #[test]
+    fn send_body_personalizes_every_number() {
+        let to = vec!["+15550001".to_string(), "+15550002".to_string()];
+        let body = send_body(
+            "+1555",
+            &to,
+            "Hi {{ name }}",
+            &["name=Ann".to_string()],
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            body["personalization"],
+            json!([
+                {"phone_number": "+15550001", "data": {"name": "Ann"}},
+                {"phone_number": "+15550002", "data": {"name": "Ann"}}
+            ])
+        );
+        assert!(send_body("+1555", &to, "x", &["a.b=1".to_string()], None).is_err());
+        let plain = send_body("+1555", &to, "x", &[], None).unwrap();
+        assert!(plain.get("personalization").is_none());
+    }
+
+    #[test]
+    fn send_reads_the_sms_message_id_header() {
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let addr = format!("http://{}", server.server_addr());
+        let handle = std::thread::spawn(move || {
+            let req = server.recv().unwrap();
+            let resp = tiny_http::Response::from_string("")
+                .with_status_code(202)
+                .with_header(
+                    tiny_http::Header::from_bytes(&b"X-SMS-Message-Id"[..], &b"sms-1"[..]).unwrap(),
+                )
+                .with_header(
+                    tiny_http::Header::from_bytes(&b"X-SMS-Send-Paused"[..], &b"true"[..]).unwrap(),
+                );
+            req.respond(resp).unwrap();
+        });
+        let client = {
+            let _guard = ENV_LOCK.lock().unwrap();
+            std::env::set_var("MAILERSEND_API_BASE_URL", &addr);
+            let c = Client::new("t".into(), false);
+            std::env::remove_var("MAILERSEND_API_BASE_URL");
+            c
+        };
+        let body = json!({"from": "+1", "to": ["+2"], "text": "x"});
+        send(&test_ctx(true), &client, &body).unwrap();
+        handle.join().unwrap();
     }
 }

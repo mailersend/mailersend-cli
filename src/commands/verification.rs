@@ -55,12 +55,27 @@ enum ListSub {
     Get {
         /// verification list ID
         id: String,
+        /// also list the emails with their results
+        #[arg(long)]
+        detailed: bool,
+        /// with --detailed: page of emails to show
+        #[arg(long, default_value_t = 1)]
+        page: u64,
+        /// with --detailed: emails per page (max 100)
+        #[arg(long, default_value_t = 25)]
+        limit: u64,
     },
     /// Create a verification list
     Create {
-        /// name for the verification list (required)
+        /// name for the verification list (required unless --list-id)
         #[arg(long, default_value = "")]
         name: String,
+        /// add the emails to this existing list instead of creating one
+        #[arg(long, default_value = "")]
+        list_id: String,
+        /// start verification right after the upload (needs enough credits)
+        #[arg(long)]
+        verify: bool,
         /// comma-separated list of email addresses
         #[arg(long, value_delimiter = ',')]
         emails: Option<Vec<String>>,
@@ -100,12 +115,30 @@ pub fn run(ctx: &Ctx, cmd: Cmd) -> Result<()> {
         Sub::Status { id } => status(ctx, &id),
         Sub::List { command } => match command {
             ListSub::List { limit } => list_list(ctx, limit),
-            ListSub::Get { id } => list_get(ctx, &id),
+            ListSub::Get {
+                id,
+                detailed,
+                page,
+                limit,
+            } => {
+                let query: Vec<(&str, String)> = if detailed {
+                    vec![
+                        ("detailed", "true".to_string()),
+                        ("page", page.to_string()),
+                        ("limit", limit.to_string()),
+                    ]
+                } else {
+                    Vec::new()
+                };
+                list_get(ctx, &id, &query)
+            }
             ListSub::Create {
                 name,
+                list_id,
+                verify,
                 emails,
                 emails_file,
-            } => list_create(ctx, &name, emails, &emails_file),
+            } => list_create(ctx, &name, &list_id, verify, emails, &emails_file),
             ListSub::Verify { id, wait } => list_verify(ctx, &id, wait),
             ListSub::Results { id, limit, status } => list_results(ctx, &id, limit, &status),
         },
@@ -237,10 +270,10 @@ fn list_list(ctx: &Ctx, limit: u64) -> Result<()> {
     Ok(())
 }
 
-fn list_get(ctx: &Ctx, id: &str) -> Result<()> {
+fn list_get(ctx: &Ctx, id: &str, query: &[(&str, String)]) -> Result<()> {
     let client = ctx.client()?;
 
-    let body = client.get(&format!("/email-verification/{id}"))?;
+    let body = client.get_with(&format!("/email-verification/{id}"), query)?;
 
     if ctx.json {
         return output::json(&body);
@@ -316,18 +349,41 @@ fn list_get(ctx: &Ctx, id: &str) -> Result<()> {
     ];
 
     output::table(&["FIELD", "VALUE"], &rows);
+
+    let emails = &d["emails"];
+    if let Some(list) = emails["data"].as_array() {
+        let rows: Vec<Vec<String>> = list
+            .iter()
+            .map(|e| vec![jstr(e, "address"), jstr(e, "result")])
+            .collect();
+        println!();
+        output::table(&["EMAIL", "RESULT"], &rows);
+        let p = &emails["pagination"];
+        println!(
+            "Page {} of {} ({} emails)",
+            jint(p, "current_page"),
+            jint(p, "last_page"),
+            jint(p, "total")
+        );
+    }
     Ok(())
 }
 
 fn list_create(
     ctx: &Ctx,
     name: &str,
+    list_id: &str,
+    verify: bool,
     emails: Option<Vec<String>>,
     emails_file: &str,
 ) -> Result<()> {
     let client = ctx.client()?;
 
-    let name = prompt::require_arg(name, "name", "Verification list name")?;
+    let name = if list_id.is_empty() {
+        prompt::require_arg(name, "name", "Verification list name")?
+    } else {
+        name.to_string()
+    };
 
     let mut emails = emails.unwrap_or_default();
     if !emails_file.is_empty() {
@@ -346,7 +402,7 @@ fn list_create(
 
     let result = client.post(
         "/email-verification",
-        &json!({ "name": name, "emails": emails }),
+        &create_body(&name, list_id, verify, &emails),
     )?;
 
     if ctx.json {
@@ -382,7 +438,7 @@ fn list_verify(ctx: &Ctx, id: &str, wait: bool) -> Result<()> {
         let poll = client.get(&format!("/email-verification/{id}"))?;
         let status_name = jpath(&poll, "data.status.name");
 
-        println!("Waiting... (status: {status_name})");
+        eprintln!("Waiting... (status: {status_name})");
 
         if status_name == "verified" || status_name == "failed" {
             if ctx.json {
@@ -414,6 +470,21 @@ fn list_results(ctx: &Ctx, id: &str, limit: u64, statuses: &[String]) -> Result<
 
     output::table(&["EMAIL", "RESULT", "REASON"], &rows);
     Ok(())
+}
+
+/// With `list_id` the emails are appended to that list and `name` may be empty.
+fn create_body(name: &str, list_id: &str, verify: bool, emails: &[String]) -> Value {
+    let mut body = json!({ "emails": emails });
+    if !name.is_empty() {
+        body["name"] = json!(name);
+    }
+    if !list_id.is_empty() {
+        body["list_id"] = json!(list_id);
+    }
+    if verify {
+        body["verify"] = json!(true);
+    }
+    body
 }
 
 /// Fetches list results. Each status goes out as `results[]`.
@@ -471,5 +542,18 @@ mod tests {
 
         let reqs = mock.finish();
         assert!(reqs[0].query_values("results[]").is_empty());
+    }
+
+    #[test]
+    fn create_body_appends_and_verifies() {
+        let emails = vec!["a@x.com".to_string()];
+        assert_eq!(
+            create_body("", "list-1", true, &emails),
+            json!({"emails": ["a@x.com"], "list_id": "list-1", "verify": true})
+        );
+        assert_eq!(
+            create_body("New", "", false, &emails),
+            json!({"emails": ["a@x.com"], "name": "New"})
+        );
     }
 }

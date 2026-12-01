@@ -25,6 +25,15 @@ enum Sub {
         /// filter by domain name or ID
         #[arg(long, default_value = "")]
         domain: String,
+        /// filter by email address
+        #[arg(long, default_value = "")]
+        query: String,
+        /// sort by email, created_at or verified_at (default created_at)
+        #[arg(long, default_value = "")]
+        order_by: String,
+        /// sort order, asc or desc (default asc)
+        #[arg(long, default_value = "")]
+        order: String,
     },
     /// Get sender identity details
     #[command(arg_required_else_help = true)]
@@ -103,7 +112,16 @@ fn id_path(id_or_email: &str) -> String {
 pub fn run(ctx: &Ctx, cmd: Cmd) -> Result<()> {
     let client = ctx.client()?;
     match cmd.command {
-        Sub::List { limit, domain } => list(ctx, &client, limit, &domain),
+        Sub::List {
+            limit,
+            domain,
+            query,
+            order_by,
+            order,
+        } => {
+            let q = list_query(&client, &domain, &query, &order_by, &order)?;
+            list(ctx, &client, limit, &q)
+        }
         Sub::Get { id_or_email } => get(ctx, &client, &id_or_email),
         Sub::Create {
             domain,
@@ -148,13 +166,28 @@ pub fn run(ctx: &Ctx, cmd: Cmd) -> Result<()> {
     }
 }
 
-fn list(ctx: &Ctx, client: &Client, limit: u64, domain: &str) -> Result<()> {
-    let mut domain_id = String::new();
+/// Only the filters that are set go out; an empty `domain_id` used to be sent.
+fn list_query(
+    client: &Client,
+    domain: &str,
+    query: &str,
+    order_by: &str,
+    order: &str,
+) -> Result<Vec<(&'static str, String)>> {
+    let mut q = Vec::new();
     if !domain.is_empty() {
-        domain_id = resolve_domain_id(client, domain)?;
+        q.push(("domain_id", resolve_domain_id(client, domain)?));
     }
+    for (key, value) in [("query", query), ("order_by", order_by), ("order", order)] {
+        if !value.is_empty() {
+            q.push((key, value.to_string()));
+        }
+    }
+    Ok(q)
+}
 
-    let items = api::fetch_all_paged(client, "/identities", &[("domain_id", domain_id)], limit)?;
+fn list(ctx: &Ctx, client: &Client, limit: u64, query: &[(&str, String)]) -> Result<()> {
+    let items = api::fetch_all_paged(client, "/identities", query, limit)?;
 
     if ctx.json {
         return output::json(&items);
@@ -388,9 +421,14 @@ mod tests {
     fn list_hits_identities_endpoint() {
         let (client, server) = mock(list_response());
 
-        list(&test_ctx(false), &client, 0, "").expect("list");
+        list(&test_ctx(false), &client, 0, &[]).expect("list");
 
         let cap = server.join().expect("server thread");
+        assert!(
+            !cap.url.contains("domain_id"),
+            "no empty domain_id: {}",
+            cap.url
+        );
         assert_eq!(cap.method, "GET");
         assert_eq!(cap.url.split('?').next().unwrap(), "/identities");
         assert_eq!(cap.auth, "Bearer test-token");
@@ -400,7 +438,8 @@ mod tests {
     fn list_sends_domain_id_query() {
         let (client, server) = mock(list_response());
 
-        list(&test_ctx(false), &client, 0, "dom-1").expect("list");
+        let q = list_query(&client, "dom-1", "", "", "").expect("query");
+        list(&test_ctx(false), &client, 0, &q).expect("list");
 
         let cap = server.join().expect("server thread");
         assert!(cap.url.contains("domain_id=dom-1"));
@@ -582,5 +621,20 @@ mod tests {
         assert_eq!(reqs.len(), 1, "only the lookup, no POST: {reqs:?}");
         assert_eq!(reqs[0].method, "GET");
         assert!(err.to_string().contains("not found"), "got {err}");
+    }
+
+    #[test]
+    fn list_query_sends_only_set_filters() {
+        let mock = crate::testutil::Mock::fixed(json!({}));
+        let q = list_query(&mock.client, "", "john", "created_at", "desc").unwrap();
+        assert!(mock.finish().is_empty());
+        assert_eq!(
+            q,
+            vec![
+                ("query", "john".to_string()),
+                ("order_by", "created_at".to_string()),
+                ("order", "desc".to_string()),
+            ]
+        );
     }
 }

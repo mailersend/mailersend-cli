@@ -51,6 +51,9 @@ enum Sub {
         /// domain IDs
         #[arg(long, value_delimiter = ',')]
         domains: Option<Vec<String>>,
+        /// require the user to change their password periodically
+        #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+        requires_periodic_password_change: Option<bool>,
     },
     /// Delete a user
     #[command(arg_required_else_help = true)]
@@ -79,6 +82,9 @@ enum InviteSub {
         /// domain IDs
         #[arg(long, value_delimiter = ',')]
         domains: Option<Vec<String>>,
+        /// require the user to change their password periodically
+        #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+        requires_periodic_password_change: Option<bool>,
     },
     /// List pending invites
     List {
@@ -117,7 +123,12 @@ pub fn run(ctx: &Ctx, cmd: Cmd) -> Result<()> {
                 permissions,
                 templates,
                 domains,
-            } => invite_create(ctx, &email, &role, permissions, templates, domains),
+                requires_periodic_password_change,
+            } => {
+                let mut payload = invite_payload(&email, &role, permissions, templates, domains);
+                set_password_policy(&mut payload, requires_periodic_password_change);
+                invite_create(ctx, &email, &role, payload)
+            }
             InviteSub::List { limit } => invite_list(ctx, limit),
             InviteSub::Get { id } => invite_get(ctx, &id),
             InviteSub::Resend { id } => invite_resend(ctx, &id),
@@ -129,7 +140,16 @@ pub fn run(ctx: &Ctx, cmd: Cmd) -> Result<()> {
             permissions,
             templates,
             domains,
-        } => update(ctx, &id, role, permissions, templates, domains),
+            requires_periodic_password_change,
+        } => update(
+            ctx,
+            &id,
+            role,
+            permissions,
+            templates,
+            domains,
+            requires_periodic_password_change,
+        ),
         Sub::Delete { id } => delete(ctx, &id),
     }
 }
@@ -198,20 +218,19 @@ fn invite_payload(
     payload
 }
 
-fn invite_create(
-    ctx: &Ctx,
-    email: &str,
-    role: &str,
-    permissions: Option<Vec<String>>,
-    templates: Option<Vec<String>>,
-    domains: Option<Vec<String>>,
-) -> Result<()> {
+fn set_password_policy(payload: &mut Value, requires_change: Option<bool>) {
+    if let Some(v) = requires_change {
+        payload["requires_periodic_password_change"] = json!(v);
+    }
+}
+
+fn invite_create(ctx: &Ctx, email: &str, role: &str, mut payload: Value) -> Result<()> {
     let client = ctx.client()?;
 
     let email = prompt::require_arg(email, "email", "Email address")?;
     let role = prompt::require_arg(role, "role", "User role")?;
-
-    let payload = invite_payload(&email, &role, permissions, templates, domains);
+    payload["email"] = json!(email);
+    payload["role"] = json!(role);
 
     let body = client.post("/users", &payload)?;
 
@@ -289,8 +308,12 @@ fn update_user(
     permissions: Option<&[String]>,
     templates: Option<&[String]>,
     domains: Option<&[String]>,
+    requires_periodic_password_change: Option<bool>,
 ) -> Result<Value> {
     let mut payload = Map::new();
+    if let Some(v) = requires_periodic_password_change {
+        payload.insert("requires_periodic_password_change".to_string(), json!(v));
+    }
     if let Some(role) = role {
         payload.insert("role".to_string(), json!(role));
     }
@@ -306,6 +329,7 @@ fn update_user(
     client.put(&format!("/users/{id}"), &Value::Object(payload))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn update(
     ctx: &Ctx,
     id: &str,
@@ -313,6 +337,7 @@ fn update(
     permissions: Option<Vec<String>>,
     templates: Option<Vec<String>>,
     domains: Option<Vec<String>>,
+    requires_periodic_password_change: Option<bool>,
 ) -> Result<()> {
     let client = ctx.client()?;
 
@@ -323,6 +348,7 @@ fn update(
         permissions.as_deref(),
         templates.as_deref(),
         domains.as_deref(),
+        requires_periodic_password_change,
     )?;
 
     if ctx.json {
@@ -488,7 +514,7 @@ mod tests {
         let (mock, base) = Mock::start();
         let client = client_for(&base);
 
-        update_user(&client, "usr-1", Some("admin"), None, None, None).unwrap();
+        update_user(&client, "usr-1", Some("admin"), None, None, None, None).unwrap();
         update_user(
             &client,
             "usr-1",
@@ -496,10 +522,17 @@ mod tests {
             Some(&["emails.read".to_string()]),
             Some(&["tmpl-1".to_string(), "tmpl-2".to_string()]),
             None,
+            None,
         )
         .unwrap();
+        update_user(&client, "usr-2", None, None, None, None, Some(true)).unwrap();
 
         let reqs = mock.finish();
+        assert!(
+            reqs.iter()
+                .any(|r| r == "PUT /users/usr-2 {\"requires_periodic_password_change\":true}"),
+            "expected the password policy flag, got {reqs:?}"
+        );
         assert!(
             reqs.iter()
                 .any(|r| r == "PUT /users/usr-1 {\"role\":\"admin\"}"),
@@ -558,5 +591,15 @@ mod tests {
             reqs.iter().any(|r| r == "DELETE /invites/inv-1 "),
             "expected DELETE /invites/inv-1, got {reqs:?}"
         );
+    }
+
+    #[test]
+    fn invite_payload_takes_password_policy() {
+        let mut p = invite_payload("a@x.com", "admin", None, None, None);
+        set_password_policy(&mut p, Some(false));
+        assert_eq!(p["requires_periodic_password_change"], false);
+        let mut p = invite_payload("a@x.com", "admin", None, None, None);
+        set_password_policy(&mut p, None);
+        assert!(p.get("requires_periodic_password_change").is_none());
     }
 }
