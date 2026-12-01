@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{bail, Result};
 use clap::{Args, Subcommand};
 use serde_json::{json, Value};
 
@@ -288,7 +288,11 @@ fn delete(_ctx: &Ctx, client: &Client, id_or_email: &str) -> Result<()> {
 fn resend_identity(client: &Client, id_or_email: &str) -> Result<Value> {
     let id = if id_or_email.contains('@') {
         let found = client.get(&id_path(id_or_email))?;
-        jstr(&found["data"], "id")
+        let id = jstr(&found["data"], "id");
+        if id.is_empty() {
+            bail!("identity {id_or_email} not found");
+        }
+        id
     } else {
         id_or_email.to_string()
     };
@@ -566,5 +570,17 @@ mod tests {
         assert_eq!(reqs[0].path(), "/identities/email/john@test.com");
         assert_eq!(reqs[1].method, "POST");
         assert_eq!(reqs[1].path(), "/identities/idn-7/resend");
+    }
+
+    #[test]
+    fn resend_by_email_without_id_fails_before_posting() {
+        let mock = crate::testutil::Mock::fixed(json!({"data": {}}));
+
+        let err = resend_identity(&mock.client, "john@test.com").unwrap_err();
+
+        let reqs = mock.finish();
+        assert_eq!(reqs.len(), 1, "only the lookup, no POST: {reqs:?}");
+        assert_eq!(reqs[0].method, "GET");
+        assert!(err.to_string().contains("not found"), "got {err}");
     }
 }
