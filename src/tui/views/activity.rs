@@ -2,8 +2,8 @@ use anyhow::Result;
 use chrono::{Duration, Utc};
 use crossterm::event::KeyCode;
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Modifier, Style};
-use ratatui::text::{Line, Span};
+use ratatui::style::Style;
+use ratatui::text::Line;
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 use serde_json::Value;
@@ -213,28 +213,9 @@ impl View {
     }
 
     fn domain_chrome(&self) -> Vec<Line<'static>> {
-        let mut tabs: Vec<Span<'static>> = Vec::new();
-        let mut bar_width = 0usize;
-        for (i, d) in self.domains.iter().enumerate() {
-            let mut name = jstr(d, "name");
-            if name.chars().count() > 20 {
-                name = format!("{}...", name.chars().take(17).collect::<String>());
-            }
-            let label = format!("  {name}  ");
-            bar_width += label.chars().count();
-            let style = if i == self.active_domain_idx {
-                Style::new()
-                    .fg(theme::PRIMARY)
-                    .bg(theme::BG_SELECTED)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::new()
-            };
-            tabs.push(Span::styled(label, style));
-        }
-
+        let (tabs, bar_width) = super::domain_tabs(&self.domains, self.active_domain_idx);
         vec![
-            Line::from(tabs),
+            tabs,
             Line::styled("─".repeat(bar_width), Style::new().fg(theme::MUTED)),
             Line::styled(
                 format!(

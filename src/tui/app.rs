@@ -26,6 +26,11 @@ pub enum Msg {
     Messages(Result<Vec<Value>>),
     MessageDetail(Result<Value>),
     Suppressions(Result<Vec<suppressions::Item>>),
+    Templates(Result<Vec<Value>>),
+    TemplateDetail(Result<Value>),
+    EmailDomains(Result<Vec<Value>>),
+    Emails(Result<Vec<Value>>),
+    EmailDetail(Result<Value>),
 }
 
 #[derive(PartialEq, Eq)]
@@ -47,6 +52,8 @@ pub struct App {
     analytics: views::analytics::View,
     messages: views::messages::View,
     suppressions: suppressions::View,
+    templates: views::templates::View,
+    emails: views::emails::View,
     active: ViewType,
     focus: Focus,
     show_help: bool,
@@ -69,6 +76,8 @@ impl App {
             analytics: views::analytics::View::new(),
             messages: views::messages::View::new(),
             suppressions: suppressions::View::new(),
+            templates: views::templates::View::new(),
+            emails: views::emails::View::new(),
             active: ViewType::Domains,
             focus: Focus::Content,
             show_help: false,
@@ -146,6 +155,40 @@ impl App {
                     self.suppressions.table.set_loading(false);
                     self.err = Some(e.to_string());
                 }
+                Msg::Templates(Ok(items)) => self.templates.set_loaded(items),
+                Msg::Templates(Err(e)) => {
+                    self.templates.loading = false;
+                    self.templates.table.set_loading(false);
+                    self.err = Some(e.to_string());
+                }
+                Msg::TemplateDetail(Ok(d)) => self.templates.set_detail(d),
+                Msg::TemplateDetail(Err(e)) => {
+                    self.templates.loading_detail = false;
+                    self.err = Some(e.to_string());
+                }
+                Msg::EmailDomains(Ok(domains)) => {
+                    self.emails.set_domains(domains);
+                    match self.emails.domain_id() {
+                        Some(id) => self.spawn_emails(&id),
+                        None => self.emails.no_domains(),
+                    }
+                }
+                Msg::EmailDomains(Err(e)) => {
+                    self.emails.loading = false;
+                    self.emails.loading_domains = false;
+                    self.err = Some(e.to_string());
+                }
+                Msg::Emails(Ok(items)) => self.emails.set_loaded(items),
+                Msg::Emails(Err(e)) => {
+                    self.emails.loading = false;
+                    self.emails.table.set_loading(false);
+                    self.err = Some(e.to_string());
+                }
+                Msg::EmailDetail(Ok(d)) => self.emails.set_detail(d),
+                Msg::EmailDetail(Err(e)) => {
+                    self.emails.loading_detail = false;
+                    self.err = Some(e.to_string());
+                }
             }
         }
         if self.active_view_loading() {
@@ -162,6 +205,8 @@ impl App {
             ViewType::Analytics => self.analytics.loading,
             ViewType::Messages => self.messages.loading,
             ViewType::Suppressions => self.suppressions.loading,
+            ViewType::Templates => self.templates.loading,
+            ViewType::Emails => self.emails.loading,
         }
     }
 
@@ -172,6 +217,8 @@ impl App {
             ViewType::Analytics => self.analytics.data.stats.len(),
             ViewType::Messages => self.messages.items.len(),
             ViewType::Suppressions => self.suppressions.items.len(),
+            ViewType::Templates => self.templates.items.len(),
+            ViewType::Emails => self.emails.items.len(),
         }
     }
 
@@ -205,6 +252,16 @@ impl App {
                 let tab = self.suppressions.active_tab;
                 self.spawn_suppressions(tab);
             }
+            ViewType::Templates => {
+                self.templates.loading = true;
+                self.templates.table.set_loading(true);
+                self.spawn(|c| Msg::Templates(views::templates::fetch(c)));
+            }
+            ViewType::Emails => {
+                self.emails.loading = true;
+                self.emails.loading_domains = true;
+                self.spawn(|c| Msg::EmailDomains(views::activity::fetch_domains(c)));
+            }
         }
         self.spinner
             .set_label(format!("Loading {}...", self.active.label()));
@@ -221,6 +278,35 @@ impl App {
                 self.activity.table.set_loading(false);
             }
         }
+    }
+
+    fn refresh_emails(&mut self) {
+        self.err = None;
+        self.emails.loading = true;
+        match self.emails.domain_id() {
+            Some(id) => self.spawn_emails(&id),
+            None => {
+                self.emails.loading = false;
+                self.emails.table.set_loading(false);
+            }
+        }
+    }
+
+    /// Runs `fetch` on a background thread and sends its message back.
+    fn spawn<F>(&self, fetch: F)
+    where
+        F: FnOnce(&Client) -> Msg + Send + 'static,
+    {
+        let client = self.client.clone();
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let _ = tx.send(fetch(&client));
+        });
+    }
+
+    fn spawn_emails(&self, domain_id: &str) {
+        let id = domain_id.to_string();
+        self.spawn(move |c| Msg::Emails(views::emails::fetch(c, &id)));
     }
 
     fn spawn_domains(&self) {
@@ -349,6 +435,14 @@ impl App {
                 self.switch_view(ViewType::Suppressions);
                 return false;
             }
+            KeyCode::Char('6') => {
+                self.switch_view(ViewType::Templates);
+                return false;
+            }
+            KeyCode::Char('7') => {
+                self.switch_view(ViewType::Emails);
+                return false;
+            }
             _ => {}
         }
 
@@ -384,14 +478,25 @@ impl App {
             ViewType::Analytics => self.analytics.handle_key(code),
             ViewType::Messages => self.messages.handle_key(code),
             ViewType::Suppressions => self.suppressions.handle_key(code),
+            ViewType::Templates => self.templates.handle_key(code),
+            ViewType::Emails => self.emails.handle_key(code),
         };
         match result {
             KeyResult::None => {}
             KeyResult::Fetch => match self.active {
                 ViewType::Activity => self.refresh_activity(),
+                ViewType::Emails => self.refresh_emails(),
                 _ => self.fetch_active(),
             },
-            KeyResult::FetchDetail(id) => self.spawn_message_detail(id),
+            KeyResult::FetchDetail(id) => match self.active {
+                ViewType::Templates => {
+                    self.spawn(move |c| Msg::TemplateDetail(views::templates::fetch_detail(c, &id)))
+                }
+                ViewType::Emails => {
+                    self.spawn(move |c| Msg::EmailDetail(views::emails::fetch_detail(c, &id)))
+                }
+                _ => self.spawn_message_detail(id),
+            },
         }
     }
 
@@ -485,6 +590,8 @@ impl App {
             ViewType::Analytics => self.analytics.render(frame, inner, focused),
             ViewType::Messages => self.messages.render(frame, inner, focused),
             ViewType::Suppressions => self.suppressions.render(frame, inner, focused),
+            ViewType::Templates => self.templates.render(frame, inner, focused),
+            ViewType::Emails => self.emails.render(frame, inner, focused),
         }
     }
 
@@ -504,5 +611,47 @@ impl App {
         }
 
         self.statusbar.render(frame, area);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::backend::TestBackend;
+    use serde_json::json;
+
+    fn screen(app: &mut App) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(110, 30)).unwrap();
+        terminal.draw(|f| app.draw(f)).unwrap();
+        let buf = terminal.backend().buffer().clone();
+        buf.content().iter().map(|c| c.symbol()).collect()
+    }
+
+    #[test]
+    fn dashboard_draws_templates_and_email_log() {
+        let mock = crate::testutil::Mock::fixed(json!({}));
+        let mut app = App::new(mock.client.clone(), "test".into());
+
+        app.active = ViewType::Templates;
+        app.templates.set_loaded(vec![
+            json!({"id": "t1", "name": "Welcome email", "type": "html"}),
+        ]);
+        let s = screen(&mut app);
+        assert!(s.contains("Templates"), "sidebar entry");
+        assert!(s.contains("Email Log"), "sidebar entry");
+        assert!(s.contains("Welcome email"));
+
+        app.active = ViewType::Emails;
+        app.emails
+            .set_domains(vec![json!({"id": "d1", "name": "example.com"})]);
+        app.emails.set_loaded(vec![json!({
+            "id": "e1", "to": "ann@example.org", "subject": "Receipt",
+            "status": "delivered", "created_at": "2026-12-01T10:00:00Z"
+        })]);
+        let s = screen(&mut app);
+        assert!(s.contains("example.com"));
+        assert!(s.contains("ann@example.org"));
+        assert!(s.contains("delivered"));
+        drop(mock);
     }
 }
