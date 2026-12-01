@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{bail, Result};
 use clap::{Args, Subcommand};
 use serde_json::{json, Value};
 
@@ -596,13 +596,14 @@ fn number_get(ctx: &Ctx, client: &Client, id: &str) -> Result<()> {
     Ok(())
 }
 
+// The API reads `paused` from the query string, not the body.
 fn number_update(ctx: &Ctx, client: &Client, id: &str, paused: Option<bool>) -> Result<()> {
-    let mut body = json!({});
+    let mut query: Vec<(&str, String)> = Vec::new();
     if let Some(v) = paused {
-        body["paused"] = json!(v);
+        query.push(("paused", v.to_string()));
     }
 
-    let result = client.put(&format!("/sms-numbers/{id}"), &body)?;
+    let result = client.request("PUT", &format!("/sms-numbers/{id}"), &query, None)?;
 
     if ctx.json {
         return output::json(&result);
@@ -672,12 +673,15 @@ fn recipient_get(ctx: &Ctx, client: &Client, id: &str) -> Result<()> {
     Ok(())
 }
 
+// The API reads `status` from the query string, not the body.
 fn recipient_update(ctx: &Ctx, client: &Client, id: &str, status: &str) -> Result<()> {
     let status = prompt::require_arg(status, "status", "Recipient status")?;
 
-    let result = client.put(
+    let result = client.request(
+        "PUT",
         &format!("/sms-recipients/{id}"),
-        &json!({ "status": status }),
+        &[("status", status)],
+        None,
     )?;
 
     if ctx.json {
@@ -761,6 +765,16 @@ struct InboundUpdate {
     enabled: Option<bool>,
 }
 
+/// The API requires both `comparer` and `value` once `filter` is present, so
+/// the filter goes out only when both flags are set.
+fn inbound_filter(comparer: &str, value: &str) -> Result<Option<Value>> {
+    match (comparer.is_empty(), value.is_empty()) {
+        (true, true) => Ok(None),
+        (false, false) => Ok(Some(json!({ "comparer": comparer, "value": value }))),
+        _ => bail!("--filter-comparer and --filter-value must be set together"),
+    }
+}
+
 fn inbound_create(ctx: &Ctx, client: &Client, inbound: InboundCreate<'_>) -> Result<()> {
     let InboundCreate {
         sms_number_id,
@@ -774,13 +788,15 @@ fn inbound_create(ctx: &Ctx, client: &Client, inbound: InboundCreate<'_>) -> Res
     let name = prompt::require_arg(name, "name", "Route name")?;
     let forward_url = prompt::require_arg(forward_url, "forward-url", "Forward URL")?;
 
-    let body = json!({
+    let mut body = json!({
         "sms_number_id": sms_number_id,
         "name": name,
         "forward_url": forward_url,
-        "filter": { "comparer": filter_comparer, "value": filter_value },
         "enabled": enabled.unwrap_or(true),
     });
+    if let Some(filter) = inbound_filter(filter_comparer, filter_value)? {
+        body["filter"] = filter;
+    }
 
     let result = client.post("/sms-inbounds", &body)?;
 
@@ -815,10 +831,12 @@ fn inbound_update(ctx: &Ctx, client: &Client, id: &str, update: InboundUpdate) -
     if let Some(v) = forward_url {
         body["forward_url"] = json!(v);
     }
-    body["filter"] = json!({
-        "comparer": filter_comparer.unwrap_or_default(),
-        "value": filter_value.unwrap_or_default(),
-    });
+    if let Some(filter) = inbound_filter(
+        filter_comparer.as_deref().unwrap_or_default(),
+        filter_value.as_deref().unwrap_or_default(),
+    )? {
+        body["filter"] = filter;
+    }
     if let Some(v) = enabled {
         body["enabled"] = json!(v);
     }
@@ -1132,5 +1150,94 @@ mod tests {
         let cap = server.join().expect("server thread");
         let body: Value = serde_json::from_str(&cap.body).expect("json body");
         assert_eq!(body["enabled"], false);
+    }
+
+    fn inbound(comparer: &'static str, value: &'static str) -> InboundCreate<'static> {
+        InboundCreate {
+            sms_number_id: "num-123",
+            name: "Route",
+            forward_url: "https://example.com/hook",
+            filter_comparer: comparer,
+            filter_value: value,
+            enabled: None,
+        }
+    }
+
+    #[test]
+    fn inbound_create_without_filter_flags_sends_no_filter() {
+        let (client, server) = mock(json!({"data": {"id": "inb-3"}}));
+
+        inbound_create(&test_ctx(true), &client, inbound("", "")).expect("inbound create");
+
+        let body: Value = serde_json::from_str(&server.join().unwrap().body).unwrap();
+        assert!(body.get("filter").is_none(), "got {body}");
+    }
+
+    #[test]
+    fn inbound_create_with_both_filter_flags_sends_filter() {
+        let (client, server) = mock(json!({"data": {"id": "inb-4"}}));
+
+        inbound_create(&test_ctx(true), &client, inbound("equal", "START"))
+            .expect("inbound create");
+
+        let body: Value = serde_json::from_str(&server.join().unwrap().body).unwrap();
+        assert_eq!(
+            body["filter"],
+            json!({"comparer": "equal", "value": "START"})
+        );
+    }
+
+    #[test]
+    fn inbound_filter_rejects_one_flag_without_the_other() {
+        assert!(inbound_filter("equal", "").is_err());
+        assert!(inbound_filter("", "START").is_err());
+    }
+
+    #[test]
+    fn inbound_update_without_filter_flags_sends_no_filter() {
+        let (client, server) = mock(json!({"data": {"id": "inb-5"}}));
+
+        inbound_update(
+            &test_ctx(true),
+            &client,
+            "inb-5",
+            InboundUpdate {
+                sms_number_id: None,
+                name: Some("Renamed".into()),
+                forward_url: None,
+                filter_comparer: None,
+                filter_value: None,
+                enabled: None,
+            },
+        )
+        .expect("inbound update");
+
+        let body: Value = serde_json::from_str(&server.join().unwrap().body).unwrap();
+        assert!(body.get("filter").is_none(), "got {body}");
+        assert_eq!(body["name"], "Renamed");
+    }
+
+    #[test]
+    fn number_update_sends_paused_as_query() {
+        let (client, server) = mock(json!({"data": {"id": "num-1", "paused": true}}));
+
+        number_update(&test_ctx(true), &client, "num-1", Some(true)).expect("number update");
+
+        let cap = server.join().unwrap();
+        assert_eq!(cap.method, "PUT");
+        assert_eq!(cap.url, "/sms-numbers/num-1?paused=true");
+        assert!(cap.body.is_empty(), "expected no body, got {}", cap.body);
+    }
+
+    #[test]
+    fn recipient_update_sends_status_as_query() {
+        let (client, server) = mock(json!({"data": {"id": "rec-1", "status": "opt_out"}}));
+
+        recipient_update(&test_ctx(true), &client, "rec-1", "opt_out").expect("recipient update");
+
+        let cap = server.join().unwrap();
+        assert_eq!(cap.method, "PUT");
+        assert_eq!(cap.url, "/sms-recipients/rec-1?status=opt_out");
+        assert!(cap.body.is_empty(), "expected no body, got {}", cap.body);
     }
 }

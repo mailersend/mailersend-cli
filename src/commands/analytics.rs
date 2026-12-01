@@ -148,7 +148,7 @@ fn date(
     events: &[String],
 ) -> Result<()> {
     if events.is_empty() {
-        bail!("missing required flag: --event\n\nExample:\n  mailersend-cli analytics date --date-from 2025-01-01 --date-to 2025-01-30 --event sent,delivered");
+        bail!("missing required flag: --event\n\nExample:\n  mailersend analytics date --date-from 2025-01-01 --date-to 2025-01-30 --event sent,delivered");
     }
 
     let (date_from, date_to) = default_date_range(date_from, date_to)?;

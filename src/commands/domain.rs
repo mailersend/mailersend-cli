@@ -338,35 +338,42 @@ fn dns(ctx: &Ctx, client: &Client, id_or_name: &str) -> Result<()> {
     }
 
     let d = body.get("data").cloned().unwrap_or(Value::Null);
-    let rows = vec![
-        vec![
-            "SPF".to_string(),
-            jpath(&d, "spf.hostname"),
-            jpath(&d, "spf.type"),
-            jpath(&d, "spf.value"),
-        ],
-        vec![
-            "DKIM".to_string(),
-            jpath(&d, "dkim.hostname"),
-            jpath(&d, "dkim.type"),
-            jpath(&d, "dkim.value"),
-        ],
-        vec![
-            "Return Path".to_string(),
-            jpath(&d, "return_path.hostname"),
-            jpath(&d, "return_path.type"),
-            jpath(&d, "return_path.value"),
-        ],
-        vec![
-            "Custom Tracking".to_string(),
-            jpath(&d, "custom_tracking.hostname"),
-            jpath(&d, "custom_tracking.type"),
-            jpath(&d, "custom_tracking.value"),
-        ],
-    ];
-
-    output::table(&["RECORD", "HOSTNAME", "TYPE", "VALUE"], &rows);
+    output::table(&["RECORD", "HOSTNAME", "TYPE", "VALUE"], &dns_rows(&d));
     Ok(())
+}
+
+// The legacy single `dkim` record comes back with null values; DKIM is the
+// two CNAMEs `dkim_ms1` and `dkim_ms2`. Records without a hostname (custom
+// tracking or inbound routing turned off) are skipped.
+fn dns_rows(d: &Value) -> Vec<Vec<String>> {
+    const RECORDS: [(&str, &str); 6] = [
+        ("SPF", "spf"),
+        ("DKIM 1", "dkim_ms1"),
+        ("DKIM 2", "dkim_ms2"),
+        ("Return Path", "return_path"),
+        ("Custom Tracking", "custom_tracking"),
+        ("Inbound Routing", "inbound_routing"),
+    ];
+    RECORDS
+        .iter()
+        .filter_map(|(label, key)| {
+            let hostname = jpath(d, &format!("{key}.hostname"));
+            if hostname.is_empty() {
+                return None;
+            }
+            let mut value = jpath(d, &format!("{key}.value"));
+            let priority = jpath(d, &format!("{key}.priority"));
+            if !priority.is_empty() {
+                value = format!("{priority} {value}");
+            }
+            Some(vec![
+                label.to_string(),
+                hostname,
+                jpath(d, &format!("{key}.type")),
+                value,
+            ])
+        })
+        .collect()
 }
 
 fn verify(ctx: &Ctx, client: &Client, id_or_name: &str) -> Result<()> {
@@ -540,5 +547,28 @@ mod tests {
 
         list(&test_ctx(true), &client, 0, None).expect("list --json");
         server.join().expect("server thread");
+    }
+
+    #[test]
+    fn dns_rows_show_both_dkim_cnames_and_skip_legacy_and_empty() {
+        let d = json!({
+            "spf": {"hostname": "ex.com", "type": "TXT", "value": "v=spf1 include:_spf.mailersend.net -all"},
+            "dkim_ms1": {"hostname": "ms1._domainkey.ex.com", "type": "CNAME", "value": "ms1._domainkey.mailersend.net"},
+            "dkim_ms2": {"hostname": "ms2._domainkey.ex.com", "type": "CNAME", "value": "ms2._domainkey.mailersend.net"},
+            "dkim": {"hostname": null, "type": null, "value": null},
+            "return_path": {"hostname": "mta.ex.com", "type": "CNAME", "value": "mailersend.net"},
+            "custom_tracking": {"hostname": null, "type": null, "value": null},
+            "inbound_routing": {"hostname": "inbound.ex.com", "type": "MX", "value": "inbound.mailersend.net", "priority": "10"}
+        });
+
+        let rows = dns_rows(&d);
+        let labels: Vec<&str> = rows.iter().map(|r| r[0].as_str()).collect();
+        assert_eq!(
+            labels,
+            vec!["SPF", "DKIM 1", "DKIM 2", "Return Path", "Inbound Routing"]
+        );
+        assert_eq!(rows[1][1], "ms1._domainkey.ex.com");
+        assert_eq!(rows[2][3], "ms2._domainkey.mailersend.net");
+        assert_eq!(rows[4][3], "10 inbound.mailersend.net");
     }
 }

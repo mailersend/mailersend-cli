@@ -2,7 +2,7 @@ use anyhow::{bail, Result};
 use clap::{Args, Subcommand};
 use serde_json::{json, Value};
 
-use crate::api;
+use crate::api::{self, Client};
 use crate::cli::Ctx;
 use crate::output;
 use crate::prompt;
@@ -56,7 +56,7 @@ enum BlocklistSub {
     },
     /// Add entries to the blocklist
     Add {
-        /// domain name or ID (required)
+        /// domain name or ID (omit for an account-level entry)
         #[arg(long, default_value = "")]
         domain: String,
         /// recipient emails to block
@@ -336,18 +336,7 @@ fn blocklist_add(
     patterns: Option<Vec<String>>,
 ) -> Result<()> {
     let client = ctx.client()?;
-
-    let domain_id = prompt::require_arg(domain, "domain", "Domain name or ID")?;
-    let domain_id = resolve_domain_id(&client, &domain_id)?;
-
-    let mut body = json!({ "domain_id": domain_id });
-    if let Some(recipients) = recipients.filter(|r| !r.is_empty()) {
-        body["recipients"] = json!(recipients);
-    }
-    if let Some(patterns) = patterns.filter(|p| !p.is_empty()) {
-        body["patterns"] = json!(patterns);
-    }
-
+    let body = blocklist_body(&client, domain, recipients, patterns)?;
     let result = client.post("/suppressions/blocklist", &body)?;
 
     if ctx.json {
@@ -356,6 +345,26 @@ fn blocklist_add(
 
     output::success("Blocklist entries added successfully.");
     Ok(())
+}
+
+// Without --domain the entries go to the account-level blocklist.
+fn blocklist_body(
+    client: &Client,
+    domain: &str,
+    recipients: Option<Vec<String>>,
+    patterns: Option<Vec<String>>,
+) -> Result<Value> {
+    let mut body = json!({});
+    if !domain.is_empty() {
+        body["domain_id"] = json!(resolve_domain_id(client, domain)?);
+    }
+    if let Some(recipients) = recipients.filter(|r| !r.is_empty()) {
+        body["recipients"] = json!(recipients);
+    }
+    if let Some(patterns) = patterns.filter(|p| !p.is_empty()) {
+        body["patterns"] = json!(patterns);
+    }
+    Ok(body)
 }
 
 fn add(
@@ -479,4 +488,48 @@ fn on_hold_delete(ctx: &Ctx, ids: Option<Vec<String>>, all: bool) -> Result<()> 
 
     output::success("On-hold entries deleted successfully.");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil::Mock;
+
+    #[test]
+    fn blocklist_body_without_domain_is_account_level() {
+        let mock = Mock::fixed(json!({}));
+
+        let body = blocklist_body(
+            &mock.client,
+            "",
+            Some(vec!["spam@example.com".to_string()]),
+            None,
+        )
+        .unwrap();
+
+        assert!(mock.finish().is_empty(), "no domain lookup expected");
+        assert_eq!(body, json!({"recipients": ["spam@example.com"]}));
+    }
+
+    #[test]
+    fn blocklist_body_with_domain_name_sends_domain_id() {
+        let mock = Mock::fixed(json!({
+            "data": [{"id": "dom-1", "name": "example.com"}],
+            "links": {"next": null}
+        }));
+
+        let body = blocklist_body(
+            &mock.client,
+            "example.com",
+            None,
+            Some(vec!["*@spam.test".to_string()]),
+        )
+        .unwrap();
+
+        mock.finish();
+        assert_eq!(
+            body,
+            json!({"domain_id": "dom-1", "patterns": ["*@spam.test"]})
+        );
+    }
 }

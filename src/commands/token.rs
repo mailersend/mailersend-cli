@@ -34,7 +34,7 @@ enum Sub {
         /// token name (required)
         #[arg(long, default_value = "")]
         name: String,
-        /// domain name or ID (required)
+        /// domain name or ID (omit for a token not tied to one domain)
         #[arg(long, default_value = "")]
         domain: String,
         /// token scopes (required)
@@ -131,23 +131,24 @@ fn get(ctx: &Ctx, id: &str) -> Result<()> {
     Ok(())
 }
 
+// `domain_id` is optional: without it the token is not tied to one domain.
 fn create_token(client: &Client, name: &str, domain_id: &str, scopes: &[String]) -> Result<Value> {
-    client.post(
-        "/token",
-        &json!({
-            "name": name,
-            "domain_id": domain_id,
-            "scopes": scopes,
-        }),
-    )
+    let mut body = json!({ "name": name, "scopes": scopes });
+    if !domain_id.is_empty() {
+        body["domain_id"] = json!(domain_id);
+    }
+    client.post("/token", &body)
 }
 
 fn create(ctx: &Ctx, name: &str, domain: &str, scopes: Option<Vec<String>>) -> Result<()> {
     let client = ctx.client()?;
 
     let name = prompt::require_arg(name, "name", "Token name")?;
-    let domain_id = prompt::require_arg(domain, "domain", "Domain name or ID")?;
-    let domain_id = resolve_domain_id(&client, &domain_id)?;
+    let domain_id = if domain.is_empty() {
+        String::new()
+    } else {
+        resolve_domain_id(&client, domain)?
+    };
     let scopes = prompt::require_slice_arg(&scopes.unwrap_or_default(), "scopes", "Token scopes")?;
 
     let result = create_token(&client, &name, &domain_id, &scopes)?;
@@ -328,6 +329,21 @@ mod tests {
                 && r.contains(r#""scopes":["domains.read","emails.send"]"#)),
             "expected POST /token with name/domain_id/scopes body, got {reqs:?}"
         );
+    }
+
+    #[test]
+    fn create_without_domain_omits_domain_id() {
+        let (mock, base) = Mock::start();
+        let client = client_for(&base);
+
+        create_token(&client, "ci", "", &["domains.read".to_string()]).unwrap();
+
+        let reqs = mock.finish();
+        let post = reqs
+            .iter()
+            .find(|r| r.starts_with("POST /token "))
+            .expect("POST /token");
+        assert!(!post.contains("domain_id"), "got {post}");
     }
 
     #[test]

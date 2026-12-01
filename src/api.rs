@@ -149,9 +149,9 @@ impl Client {
                 }
                 s
             };
-            println!("--> {method} {url}{qs}");
+            eprintln!("--> {method} {url}{qs}");
             if let Some(b) = &body_bytes {
-                println!("--> body: {}", String::from_utf8_lossy(b));
+                eprintln!("--> body: {}", String::from_utf8_lossy(b));
             }
         }
 
@@ -179,7 +179,7 @@ impl Client {
                 Err(ureq::Error::Status(code, resp)) => (code, resp),
                 Err(ureq::Error::Transport(t)) => {
                     if self.verbose {
-                        println!("<-- error: {t}");
+                        eprintln!("<-- error: {t}");
                     }
                     last_transport_err = Some(t);
                     if attempt < MAX_RETRIES {
@@ -191,7 +191,7 @@ impl Client {
             };
 
             if self.verbose {
-                println!("<-- {status} {}", resp.status_text());
+                eprintln!("<-- {status} {}", resp.status_text());
             }
 
             let retry_after = resp
@@ -209,14 +209,14 @@ impl Client {
                 .context("failed to read response body")?;
 
             if self.verbose && !resp_body.is_empty() {
-                println!("<-- body: {}", String::from_utf8_lossy(&resp_body));
+                eprintln!("<-- body: {}", String::from_utf8_lossy(&resp_body));
             }
 
             if status >= 400 {
                 if (status == 429 || status >= 500) && attempt < MAX_RETRIES {
                     let wait = retry_after.unwrap_or(1 << attempt);
                     if self.verbose {
-                        println!("    retrying in {wait}s...");
+                        eprintln!("    retrying in {wait}s...");
                     }
                     std::thread::sleep(Duration::from_secs(wait));
                     continue;

@@ -2,7 +2,7 @@ use anyhow::Result;
 use clap::{Args, Subcommand};
 use serde_json::{json, Value};
 
-use crate::api;
+use crate::api::{self, Client};
 use crate::cli::Ctx;
 use crate::output;
 use crate::util::{jpath, jstr, resolve_domain_id};
@@ -20,18 +20,9 @@ enum Sub {
         /// maximum number of results to return
         #[arg(long, default_value_t = 25)]
         limit: u64,
-        /// filter by status (queued|sent|delivered|failed)
-        #[arg(long, default_value = "")]
-        status: String,
         /// filter by domain name or ID
         #[arg(long, default_value = "")]
         domain: String,
-        /// filter from date (YYYY-MM-DD or unix timestamp)
-        #[arg(long, default_value = "")]
-        date_from: String,
-        /// filter to date (YYYY-MM-DD or unix timestamp)
-        #[arg(long, default_value = "")]
-        date_to: String,
     },
     /// Get message details
     #[command(arg_required_else_help = true)]
@@ -53,7 +44,7 @@ enum ScheduledSub {
         /// maximum number of results to return
         #[arg(long, default_value_t = 25)]
         limit: u64,
-        /// filter by status (scheduled|sending|sent|error)
+        /// filter by status (scheduled|sent|error)
         #[arg(long, default_value = "")]
         status: String,
         /// filter by domain name or ID
@@ -76,13 +67,7 @@ enum ScheduledSub {
 
 pub fn run(ctx: &Ctx, cmd: Cmd) -> Result<()> {
     match cmd.command {
-        Sub::List {
-            limit,
-            status,
-            domain,
-            date_from,
-            date_to,
-        } => list(ctx, limit, &status, &domain, &date_from, &date_to),
+        Sub::List { limit, domain } => list(ctx, limit, &domain),
         Sub::Get { message_id } => get(ctx, &message_id),
         Sub::Scheduled { command } => match command {
             ScheduledSub::List {
@@ -102,21 +87,9 @@ fn fmt_time(s: &str) -> String {
         .unwrap_or_else(|_| s.to_string())
 }
 
-// NOTE: The API's /messages endpoint only supports page and limit. The
-// --status, --domain, --date-from, --date-to flags are kept for CLI
-// compatibility but are not passed through. This is a known limitation to
-// be addressed in a future API update.
-fn list(
-    ctx: &Ctx,
-    limit: u64,
-    _status: &str,
-    _domain: &str,
-    _date_from: &str,
-    _date_to: &str,
-) -> Result<()> {
+fn list(ctx: &Ctx, limit: u64, domain: &str) -> Result<()> {
     let client = ctx.client()?;
-
-    let items = api::fetch_all_paged(&client, "/messages", &[], limit)?;
+    let items = fetch_messages(&client, limit, domain)?;
 
     if ctx.json {
         return output::json(&items);
@@ -135,6 +108,15 @@ fn list(
 
     output::table(&["ID", "CREATED AT", "UPDATED AT"], &rows);
     Ok(())
+}
+
+// GET /messages filters only by domain_id.
+fn fetch_messages(client: &Client, limit: u64, domain: &str) -> Result<Vec<Value>> {
+    let mut query: Vec<(&str, String)> = Vec::new();
+    if !domain.is_empty() {
+        query.push(("domain_id", resolve_domain_id(client, domain)?));
+    }
+    api::fetch_all_paged(client, "/messages", &query, limit)
 }
 
 fn get(ctx: &Ctx, message_id: &str) -> Result<()> {
@@ -258,4 +240,44 @@ fn scheduled_delete(ctx: &Ctx, message_id: &str) -> Result<()> {
         "Scheduled message {message_id} deleted successfully."
     ));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil::{empty_page, Mock};
+
+    fn domains_or_empty(path: &str) -> Value {
+        if path == "/domains" {
+            json!({
+                "data": [{"id": "dom-1", "name": "example.com"}],
+                "links": {"next": null}
+            })
+        } else {
+            empty_page()
+        }
+    }
+
+    #[test]
+    fn list_by_domain_name_sends_domain_id() {
+        let mock = Mock::start(domains_or_empty);
+
+        fetch_messages(&mock.client, 25, "example.com").unwrap();
+
+        let reqs = mock.finish();
+        let msgs: Vec<_> = reqs.iter().filter(|r| r.path() == "/messages").collect();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].query_values("domain_id"), vec!["dom-1"]);
+    }
+
+    #[test]
+    fn list_without_domain_sends_no_filter() {
+        let mock = Mock::start(domains_or_empty);
+
+        fetch_messages(&mock.client, 25, "").unwrap();
+
+        let reqs = mock.finish();
+        assert_eq!(reqs.len(), 1);
+        assert!(reqs[0].query_values("domain_id").is_empty());
+    }
 }

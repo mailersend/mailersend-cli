@@ -49,8 +49,14 @@ enum Sub {
         /// webhook events (required)
         #[arg(long, value_delimiter = ',')]
         events: Option<Vec<String>>,
-        /// whether the webhook is enabled
-        #[arg(long, default_value_t = true)]
+        /// whether the webhook is enabled (--enabled=false creates it disabled)
+        #[arg(
+            long,
+            default_value_t = true,
+            action = clap::ArgAction::Set,
+            num_args = 0..=1,
+            default_missing_value = "true"
+        )]
         enabled: bool,
         /// webhook payload version (1=legacy, 2=recommended)
         #[arg(long, default_value_t = 2)]
@@ -487,5 +493,29 @@ mod tests {
         let cap = server.join().expect("server thread");
         assert_eq!(cap.method, "DELETE");
         assert_eq!(cap.url, "/webhooks/wh-1");
+    }
+
+    fn parse_create_enabled(args: &[&str]) -> bool {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct T {
+            #[command(subcommand)]
+            sub: Sub,
+        }
+        let mut argv = vec!["webhook", "create"];
+        argv.extend_from_slice(args);
+        match T::try_parse_from(argv).expect("parse").sub {
+            Sub::Create { enabled, .. } => enabled,
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn create_enabled_flag_accepts_false() {
+        assert!(parse_create_enabled(&[]));
+        assert!(parse_create_enabled(&["--enabled"]));
+        assert!(parse_create_enabled(&["--enabled=true"]));
+        assert!(!parse_create_enabled(&["--enabled=false"]));
+        assert!(!parse_create_enabled(&["--enabled", "false"]));
     }
 }

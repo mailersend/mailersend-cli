@@ -85,9 +85,11 @@ enum ListSub {
         /// maximum number of results to return (0 = all)
         #[arg(long, default_value_t = 0)]
         limit: u64,
-        /// filter by status (valid, invalid, catch_all, mailbox_full, role, unknown)
-        #[arg(long, default_value = "")]
-        status: String,
+        /// filter by result, comma-separated (valid, catch_all, mailbox_full,
+        /// role_based, unknown, failed, syntax_error, typo, mailbox_not_found,
+        /// disposable, mailbox_blocked, queued, not_verified, temporary_failure)
+        #[arg(long, value_delimiter = ',')]
+        status: Vec<String>,
     },
 }
 
@@ -105,11 +107,7 @@ pub fn run(ctx: &Ctx, cmd: Cmd) -> Result<()> {
                 emails_file,
             } => list_create(ctx, &name, emails, &emails_file),
             ListSub::Verify { id, wait } => list_verify(ctx, &id, wait),
-            ListSub::Results {
-                id,
-                limit,
-                status: _,
-            } => list_results(ctx, &id, limit),
+            ListSub::Results { id, limit, status } => list_results(ctx, &id, limit, &status),
         },
     }
 }
@@ -401,15 +399,9 @@ fn list_verify(ctx: &Ctx, id: &str, wait: bool) -> Result<()> {
     }
 }
 
-fn list_results(ctx: &Ctx, id: &str, limit: u64) -> Result<()> {
+fn list_results(ctx: &Ctx, id: &str, limit: u64, statuses: &[String]) -> Result<()> {
     let client = ctx.client()?;
-
-    let items = api::fetch_all_paged(
-        &client,
-        &format!("/email-verification/{id}/results"),
-        &[],
-        limit,
-    )?;
+    let items = fetch_results(&client, id, limit, statuses)?;
 
     if ctx.json {
         return output::json(&items);
@@ -422,4 +414,62 @@ fn list_results(ctx: &Ctx, id: &str, limit: u64) -> Result<()> {
 
     output::table(&["EMAIL", "RESULT", "REASON"], &rows);
     Ok(())
+}
+
+/// Fetches list results. Each status goes out as `results[]`.
+fn fetch_results(
+    client: &api::Client,
+    id: &str,
+    limit: u64,
+    statuses: &[String],
+) -> Result<Vec<Value>> {
+    let query: Vec<(&str, String)> = statuses
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(|s| ("results[]", s.to_string()))
+        .collect();
+    api::fetch_all_paged(
+        client,
+        &format!("/email-verification/{id}/results"),
+        &query,
+        limit,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil::{empty_page, Mock};
+
+    #[test]
+    fn results_send_each_status_as_results_array() {
+        let mock = Mock::fixed(empty_page());
+
+        fetch_results(
+            &mock.client,
+            "list-1",
+            0,
+            &["valid".to_string(), "role_based".to_string()],
+        )
+        .unwrap();
+
+        let reqs = mock.finish();
+        assert_eq!(reqs[0].method, "GET");
+        assert_eq!(reqs[0].path(), "/email-verification/list-1/results");
+        assert_eq!(
+            reqs[0].query_values("results[]"),
+            vec!["valid", "role_based"]
+        );
+    }
+
+    #[test]
+    fn results_without_status_send_no_filter() {
+        let mock = Mock::fixed(empty_page());
+
+        fetch_results(&mock.client, "list-1", 0, &[]).unwrap();
+
+        let reqs = mock.finish();
+        assert!(reqs[0].query_values("results[]").is_empty());
+    }
 }
