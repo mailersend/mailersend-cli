@@ -759,4 +759,33 @@ mod tests {
         assert_eq!(reqs.len(), 2, "both pages read: {reqs:?}");
         assert_eq!(reqs[1].query_values("page"), vec!["2"]);
     }
+
+    #[test]
+    fn upgrade_keeps_going_and_reports_failures() {
+        let mock = crate::testutil::Mock::scripted(|cap| {
+            if cap.method == "PUT" && cap.path() == "/webhooks/bad" {
+                crate::testutil::Reply::status(422, json!({"message": "invalid"}))
+            } else {
+                crate::testutil::Reply::json(json!({"data": {}}))
+            }
+        });
+
+        let err = upgrade(
+            &crate::testutil::ctx(true),
+            &mock.client,
+            vec!["a".into(), "bad".into(), "c".into()],
+            false,
+            false,
+        )
+        .unwrap_err();
+
+        let puts: Vec<String> = mock
+            .finish()
+            .into_iter()
+            .filter(|r| r.method == "PUT")
+            .map(|r| r.path().to_string())
+            .collect();
+        assert_eq!(puts, vec!["/webhooks/a", "/webhooks/bad", "/webhooks/c"]);
+        assert!(err.to_string().contains("1 of 3"), "got {err}");
+    }
 }
