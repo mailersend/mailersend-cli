@@ -123,7 +123,8 @@ pub fn run(ctx: &Ctx, cmd: Cmd) -> Result<()> {
             } => {
                 let query: Vec<(&str, String)> = if detailed {
                     vec![
-                        ("detailed", "true".to_string()),
+                        // Laravel's boolean rule takes 1/0, not the string "true".
+                        ("detailed", "1".to_string()),
                         ("page", page.to_string()),
                         ("limit", limit.to_string()),
                     ]

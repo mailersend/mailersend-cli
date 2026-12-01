@@ -185,14 +185,28 @@ fn get(ctx: &Ctx, id: &str) -> Result<()> {
         return output::json(&body);
     }
 
-    let d = &body["data"];
-    let rows = vec![
+    output::table(&["FIELD", "VALUE"], &invite_rows(&body));
+    Ok(())
+}
+
+/// An invite comes back with its fields at the top level, not under
+/// `data` (which holds only domains and templates); both shapes are read.
+fn invite_rows(body: &Value) -> Vec<Vec<String>> {
+    let d = if body["data"].get("id").is_some() {
+        &body["data"]
+    } else {
+        body
+    };
+    vec![
         vec!["ID".to_string(), jstr(d, "id")],
         vec!["Email".to_string(), jstr(d, "email")],
         vec!["Role".to_string(), jstr(d, "role")],
-    ];
-    output::table(&["FIELD", "VALUE"], &rows);
-    Ok(())
+        vec![
+            "Periodic Password Change".to_string(),
+            jstr(d, "requires_periodic_password_change"),
+        ],
+        vec!["Created At".to_string(), jstr(d, "created_at")],
+    ]
 }
 
 fn invite_payload(
@@ -601,5 +615,22 @@ mod tests {
         let mut p = invite_payload("a@x.com", "admin", None, None, None);
         set_password_policy(&mut p, None);
         assert!(p.get("requires_periodic_password_change").is_none());
+    }
+
+    #[test]
+    fn invite_rows_read_top_level_and_data_shapes() {
+        let top = serde_json::json!({
+            "id": "inv-1", "email": "a@x.com", "role": "Admin",
+            "requires_periodic_password_change": true,
+            "data": {"domains": [], "templates": []}
+        });
+        let rows = invite_rows(&top);
+        assert_eq!(rows[0][1], "inv-1");
+        assert_eq!(rows[1][1], "a@x.com");
+        assert_eq!(rows[3][1], "true");
+
+        let wrapped =
+            serde_json::json!({"data": {"id": "inv-2", "email": "b@x.com", "role": "Viewer"}});
+        assert_eq!(invite_rows(&wrapped)[0][1], "inv-2");
     }
 }
