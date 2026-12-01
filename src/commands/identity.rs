@@ -83,6 +83,12 @@ enum Sub {
         /// identity ID or email
         id_or_email: String,
     },
+    /// Resend the verification email for a sender identity
+    #[command(arg_required_else_help = true)]
+    Resend {
+        /// identity ID or email
+        id_or_email: String,
+    },
 }
 
 /// Emails are addressed via the /identities/email/{email} subpath.
@@ -138,6 +144,7 @@ pub fn run(ctx: &Ctx, cmd: Cmd) -> Result<()> {
             },
         ),
         Sub::Delete { id_or_email } => delete(ctx, &client, &id_or_email),
+        Sub::Resend { id_or_email } => resend(ctx, &client, &id_or_email),
     }
 }
 
@@ -274,6 +281,33 @@ fn update(ctx: &Ctx, client: &Client, id_or_email: &str, update: IdentityUpdate)
 fn delete(_ctx: &Ctx, client: &Client, id_or_email: &str) -> Result<()> {
     client.delete(&id_path(id_or_email))?;
     output::success(&format!("Identity {id_or_email} deleted successfully."));
+    Ok(())
+}
+
+/// The resend endpoint takes only an ID, so an email is looked up first.
+fn resend_identity(client: &Client, id_or_email: &str) -> Result<Value> {
+    let id = if id_or_email.contains('@') {
+        let found = client.get(&id_path(id_or_email))?;
+        jstr(&found["data"], "id")
+    } else {
+        id_or_email.to_string()
+    };
+    client.request("POST", &format!("/identities/{id}/resend"), &[], None)
+}
+
+fn resend(ctx: &Ctx, client: &Client, id_or_email: &str) -> Result<()> {
+    let result = resend_identity(client, id_or_email)?;
+
+    if ctx.json {
+        return output::json(&result);
+    }
+
+    let d = &result["data"];
+    output::success(&format!(
+        "Verification email sent to {} (resends: {}).",
+        jstr(d, "email"),
+        jstr(d, "resends")
+    ));
     Ok(())
 }
 
@@ -506,5 +540,31 @@ mod tests {
         let cap = server.join().expect("server thread");
         assert_eq!(cap.method, "DELETE");
         assert_eq!(cap.url, "/identities/email/alice@example.com");
+    }
+
+    #[test]
+    fn resend_by_id_posts_to_resend_endpoint() {
+        let mock = crate::testutil::Mock::fixed(json!({"data": {"id": "idn-1"}}));
+
+        resend_identity(&mock.client, "idn-1").unwrap();
+
+        let reqs = mock.finish();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].method, "POST");
+        assert_eq!(reqs[0].path(), "/identities/idn-1/resend");
+        assert!(reqs[0].body.is_empty());
+    }
+
+    #[test]
+    fn resend_by_email_looks_up_the_id_first() {
+        let mock = crate::testutil::Mock::fixed(json!({"data": {"id": "idn-7"}}));
+
+        resend_identity(&mock.client, "john@test.com").unwrap();
+
+        let reqs = mock.finish();
+        assert_eq!(reqs[0].method, "GET");
+        assert_eq!(reqs[0].path(), "/identities/email/john@test.com");
+        assert_eq!(reqs[1].method, "POST");
+        assert_eq!(reqs[1].path(), "/identities/idn-7/resend");
     }
 }

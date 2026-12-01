@@ -12,11 +12,16 @@ use crate::api::{Client, ENV_LOCK};
 pub struct Captured {
     pub method: String,
     pub url: String,
+    pub body: String,
 }
 
 impl Captured {
     pub fn path(&self) -> &str {
         self.url.split('?').next().unwrap_or_default()
+    }
+
+    pub fn json(&self) -> Value {
+        serde_json::from_str(&self.body).expect("request body is JSON")
     }
 
     /// Decoded query pairs, in order.
@@ -93,10 +98,13 @@ impl Mock {
         let (tx, rx) = mpsc::channel();
         let srv = server.clone();
         let handle = std::thread::spawn(move || {
-            for req in srv.incoming_requests() {
+            for mut req in srv.incoming_requests() {
+                let mut body = String::new();
+                let _ = req.as_reader().read_to_string(&mut body);
                 let cap = Captured {
                     method: req.method().to_string(),
                     url: req.url().to_string(),
+                    body,
                 };
                 let resp_body = respond(cap.path());
                 let _ = tx.send(cap);

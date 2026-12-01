@@ -1,6 +1,6 @@
-use anyhow::Result;
+use anyhow::{bail, Context, Result};
 use clap::{Args, Subcommand};
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use crate::api::{self, Client};
 use crate::cli::Ctx;
@@ -8,7 +8,7 @@ use crate::output;
 use crate::util::{jint, jpath, jstr, resolve_domain_id};
 
 #[derive(Args)]
-#[command(long_about = "List, view, and delete email templates.")]
+#[command(long_about = "List, view, create, update and delete email templates.")]
 pub struct Cmd {
     #[command(subcommand)]
     command: Sub,
@@ -37,6 +37,146 @@ enum Sub {
         /// template ID
         template_id: String,
     },
+    /// Create a template from HTML and plain text
+    Create {
+        /// template name (max 50 chars)
+        #[arg(long)]
+        name: Option<String>,
+        #[command(flatten)]
+        content: Content,
+        /// domain name or ID
+        #[arg(long)]
+        domain: Option<String>,
+        /// category IDs, comma-separated
+        #[arg(long, value_delimiter = ',')]
+        categories: Option<Vec<String>>,
+        /// tags, comma-separated (max 5)
+        #[arg(long, value_delimiter = ',')]
+        tags: Option<Vec<String>>,
+    },
+    /// Update a template created through the API
+    #[command(
+        arg_required_else_help = true,
+        long_about = "Update a template. Only templates created through the API can be \
+updated; templates made in the app return 404."
+    )]
+    Update {
+        /// template ID
+        template_id: String,
+        /// template name (max 50 chars)
+        #[arg(long)]
+        name: Option<String>,
+        #[command(flatten)]
+        content: Content,
+        /// domain name or ID
+        #[arg(long)]
+        domain: Option<String>,
+        /// category IDs, comma-separated; pass "" to remove all
+        #[arg(long, value_delimiter = ',')]
+        categories: Option<Vec<String>>,
+        /// tags, comma-separated (max 5)
+        #[arg(long, value_delimiter = ',')]
+        tags: Option<Vec<String>>,
+        /// generate the plain text from the HTML
+        #[arg(long)]
+        auto_generate: bool,
+    },
+}
+
+/// HTML and plain text, inline or from a file.
+#[derive(Args)]
+struct Content {
+    /// HTML body
+    #[arg(long, conflicts_with = "html_file")]
+    html: Option<String>,
+    /// path to a file with the HTML body
+    #[arg(long)]
+    html_file: Option<String>,
+    /// plain text body
+    #[arg(long, conflicts_with = "text_file")]
+    text: Option<String>,
+    /// path to a file with the plain text body
+    #[arg(long)]
+    text_file: Option<String>,
+}
+
+impl Content {
+    fn read(inline: Option<String>, file: Option<String>, what: &str) -> Result<Option<String>> {
+        match (inline, file) {
+            (Some(v), _) => Ok(Some(v)),
+            (None, Some(path)) => std::fs::read_to_string(&path)
+                .with_context(|| format!("failed to read {what} file {path}"))
+                .map(Some),
+            (None, None) => Ok(None),
+        }
+    }
+
+    fn resolve(self) -> Result<(Option<String>, Option<String>)> {
+        Ok((
+            Self::read(self.html, self.html_file, "HTML")?,
+            Self::read(self.text, self.text_file, "text")?,
+        ))
+    }
+}
+
+/// Fields shared by create and update, already resolved.
+#[derive(Default)]
+struct TemplateFields {
+    name: Option<String>,
+    html: Option<String>,
+    text: Option<String>,
+    domain_id: Option<String>,
+    categories: Option<Vec<String>>,
+    tags: Option<Vec<String>>,
+}
+
+impl TemplateFields {
+    fn into_body(self) -> Value {
+        let mut body = json!({});
+        if let Some(v) = self.name {
+            body["name"] = json!(v);
+        }
+        if let Some(v) = self.html {
+            body["html"] = json!(v);
+        }
+        if let Some(v) = self.text {
+            body["text"] = json!(v);
+        }
+        if let Some(v) = self.domain_id {
+            body["domain_id"] = json!(v);
+        }
+        if let Some(v) = self.categories {
+            let ids: Vec<String> = v.into_iter().filter(|c| !c.trim().is_empty()).collect();
+            body["categories"] = json!(ids);
+        }
+        if let Some(v) = self.tags {
+            body["tags"] = json!(v);
+        }
+        body
+    }
+}
+
+fn fields(
+    client: &Client,
+    name: Option<String>,
+    content: Content,
+    domain: Option<String>,
+    categories: Option<Vec<String>>,
+    tags: Option<Vec<String>>,
+) -> Result<TemplateFields> {
+    let (html, text) = content.resolve()?;
+    let domain_id = match domain.filter(|d| !d.is_empty()) {
+        Some(d) => Some(resolve_domain_id(client, &d)?),
+        None => None,
+    };
+    Ok(TemplateFields {
+        name,
+        html,
+        text,
+        domain_id,
+        categories,
+        tags,
+    })
 }
 
 pub fn run(ctx: &Ctx, cmd: Cmd) -> Result<()> {
@@ -44,7 +184,72 @@ pub fn run(ctx: &Ctx, cmd: Cmd) -> Result<()> {
         Sub::List { limit, domain } => list(ctx, limit, &domain),
         Sub::Get { template_id } => get(ctx, &template_id),
         Sub::Delete { template_id } => delete(ctx, &template_id),
+        Sub::Create {
+            name,
+            content,
+            domain,
+            categories,
+            tags,
+        } => {
+            let client = ctx.client()?;
+            let f = fields(&client, name, content, domain, categories, tags)?;
+            let result = create_template(&client, f)?;
+            report(ctx, &result, "created")
+        }
+        Sub::Update {
+            template_id,
+            name,
+            content,
+            domain,
+            categories,
+            tags,
+            auto_generate,
+        } => {
+            let client = ctx.client()?;
+            let f = fields(&client, name, content, domain, categories, tags)?;
+            let result = update_template(&client, &template_id, f, auto_generate)?;
+            report(ctx, &result, "updated")
+        }
     }
+}
+
+fn create_template(client: &Client, f: TemplateFields) -> Result<Value> {
+    if f.html.as_deref().unwrap_or_default().is_empty() {
+        bail!("--html or --html-file is required");
+    }
+    if f.text.as_deref().unwrap_or_default().is_empty() {
+        bail!("--text or --text-file is required");
+    }
+    client.post("/templates", &f.into_body())
+}
+
+fn update_template(
+    client: &Client,
+    template_id: &str,
+    f: TemplateFields,
+    auto_generate: bool,
+) -> Result<Value> {
+    let mut body = f.into_body();
+    if auto_generate {
+        body["auto_generate"] = json!(true);
+    }
+    if body.as_object().is_some_and(|o| o.is_empty()) {
+        bail!("nothing to update: pass at least one flag");
+    }
+    client.put(&format!("/templates/{template_id}"), &body)
+}
+
+fn report(ctx: &Ctx, result: &Value, verb: &str) -> Result<()> {
+    if ctx.json {
+        return output::json(result);
+    }
+    let d = &result["data"];
+    output::success(&format!(
+        "Template {verb}: {} (ID: {})",
+        jstr(d, "name"),
+        jstr(d, "id")
+    ));
+    Ok(())
 }
 
 fn fetch_templates(client: &Client, limit: u64, domain_id: &str) -> Result<Vec<Value>> {
@@ -283,5 +488,94 @@ mod tests {
             reqs.iter().any(|r| r == "GET /templates/tmpl-abc "),
             "expected GET /templates/tmpl-abc, got {reqs:?}"
         );
+    }
+
+    fn content(html: &str, text: &str) -> TemplateFields {
+        TemplateFields {
+            name: Some("Welcome".into()),
+            html: (!html.is_empty()).then(|| html.to_string()),
+            text: (!text.is_empty()).then(|| text.to_string()),
+            ..TemplateFields::default()
+        }
+    }
+
+    #[test]
+    fn create_posts_name_html_and_text() {
+        let mock = crate::testutil::Mock::fixed(json!({"data": {"id": "t-1"}}));
+
+        create_template(&mock.client, content("<p>Hi</p>", "Hi")).unwrap();
+
+        let reqs = mock.finish();
+        assert_eq!(reqs[0].method, "POST");
+        assert_eq!(reqs[0].path(), "/templates");
+        assert_eq!(
+            reqs[0].json(),
+            json!({"name": "Welcome", "html": "<p>Hi</p>", "text": "Hi"})
+        );
+    }
+
+    #[test]
+    fn create_without_text_fails_before_calling_the_api() {
+        let mock = crate::testutil::Mock::fixed(json!({}));
+
+        let err = create_template(&mock.client, content("<p>Hi</p>", "")).unwrap_err();
+
+        assert!(mock.finish().is_empty());
+        assert!(err.to_string().contains("--text"), "got {err}");
+    }
+
+    #[test]
+    fn body_drops_empty_category_to_clear_categories() {
+        let body = TemplateFields {
+            categories: Some(vec![String::new()]),
+            tags: Some(vec!["welcome".into()]),
+            ..TemplateFields::default()
+        }
+        .into_body();
+        assert_eq!(body, json!({"categories": [], "tags": ["welcome"]}));
+    }
+
+    #[test]
+    fn update_puts_auto_generate() {
+        let mock = crate::testutil::Mock::fixed(json!({"data": {"id": "t-1"}}));
+
+        update_template(&mock.client, "t-1", content("<p>New</p>", ""), true).unwrap();
+
+        let reqs = mock.finish();
+        assert_eq!(reqs[0].method, "PUT");
+        assert_eq!(reqs[0].path(), "/templates/t-1");
+        assert_eq!(
+            reqs[0].json(),
+            json!({"name": "Welcome", "html": "<p>New</p>", "auto_generate": true})
+        );
+    }
+
+    #[test]
+    fn update_without_flags_fails() {
+        let mock = crate::testutil::Mock::fixed(json!({}));
+
+        let err = update_template(&mock.client, "t-1", TemplateFields::default(), false);
+
+        assert!(mock.finish().is_empty());
+        assert!(err.is_err());
+    }
+
+    #[test]
+    fn content_reads_html_from_file() {
+        let path = std::env::temp_dir().join(format!("ms-cli-tmpl-{}.html", std::process::id()));
+        std::fs::write(&path, "<h1>File</h1>").unwrap();
+
+        let (html, text) = Content {
+            html: None,
+            html_file: Some(path.to_string_lossy().into_owned()),
+            text: Some("File".into()),
+            text_file: None,
+        }
+        .resolve()
+        .unwrap();
+
+        std::fs::remove_file(&path).ok();
+        assert_eq!(html.as_deref(), Some("<h1>File</h1>"));
+        assert_eq!(text.as_deref(), Some("File"));
     }
 }

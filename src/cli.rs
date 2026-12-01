@@ -97,6 +97,8 @@ enum Command {
     Smtp(commands::smtp::Cmd),
     /// View API quota
     Quota(commands::quota::Cmd),
+    /// Show plan, usage and limits
+    Account(commands::account::Cmd),
     /// Manage bulk email
     #[command(name = "bulk-email")]
     Bulkemail(commands::bulkemail::Cmd),
@@ -150,6 +152,7 @@ pub fn run() -> i32 {
         Command::User(cmd) => commands::user::run(&ctx, cmd),
         Command::Smtp(cmd) => commands::smtp::run(&ctx, cmd),
         Command::Quota(cmd) => commands::quota::run(&ctx, cmd),
+        Command::Account(cmd) => commands::account::run(&ctx, cmd),
         Command::Bulkemail(cmd) => commands::bulkemail::run(&ctx, cmd),
         Command::Sms(cmd) => commands::sms::run(&ctx, cmd),
         Command::Completion { shell } => {

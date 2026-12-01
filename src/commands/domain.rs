@@ -97,6 +97,15 @@ enum Sub {
         /// domain ID or name
         domain_id_or_name: String,
     },
+    /// List recipients a domain has sent to
+    #[command(arg_required_else_help = true)]
+    Recipients {
+        /// domain ID or name
+        domain_id_or_name: String,
+        /// maximum number of recipients to return (0 = all)
+        #[arg(long, default_value_t = 0)]
+        limit: u64,
+    },
 }
 
 fn jbool(v: &Value, key: &str) -> bool {
@@ -155,6 +164,10 @@ pub fn run(ctx: &Ctx, cmd: Cmd) -> Result<()> {
         ),
         Sub::Dns { domain_id_or_name } => dns(ctx, &client, &domain_id_or_name),
         Sub::Verify { domain_id_or_name } => verify(ctx, &client, &domain_id_or_name),
+        Sub::Recipients {
+            domain_id_or_name,
+            limit,
+        } => recipients(ctx, &client, &domain_id_or_name, limit),
     }
 }
 
@@ -401,6 +414,31 @@ fn verify(ctx: &Ctx, client: &Client, id_or_name: &str) -> Result<()> {
     Ok(())
 }
 
+fn fetch_domain_recipients(client: &Client, id_or_name: &str, limit: u64) -> Result<Vec<Value>> {
+    let domain_id = resolve_domain_id(client, id_or_name)?;
+    api::fetch_all_paged(
+        client,
+        &format!("/domains/{domain_id}/recipients"),
+        &[],
+        limit,
+    )
+}
+
+fn recipients(ctx: &Ctx, client: &Client, id_or_name: &str, limit: u64) -> Result<()> {
+    let items = fetch_domain_recipients(client, id_or_name, limit)?;
+
+    if ctx.json {
+        return output::json(&items);
+    }
+
+    let rows: Vec<Vec<String>> = items
+        .iter()
+        .map(|r| vec![jstr(r, "id"), jstr(r, "email"), jstr(r, "created_at")])
+        .collect();
+    output::table(&["ID", "EMAIL", "CREATED AT"], &rows);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -570,5 +608,22 @@ mod tests {
         assert_eq!(rows[1][1], "ms1._domainkey.ex.com");
         assert_eq!(rows[2][3], "ms2._domainkey.mailersend.net");
         assert_eq!(rows[4][3], "10 inbound.mailersend.net");
+    }
+
+    #[test]
+    fn recipients_resolves_name_and_lists_domain_recipients() {
+        let mock = crate::testutil::Mock::start(|path| {
+            if path == "/domains" {
+                json!({"data": [{"id": "dom-1", "name": "example.com"}], "links": {"next": null}})
+            } else {
+                json!({"data": [{"id": "r1", "email": "a@x.com"}], "links": {"next": null}})
+            }
+        });
+
+        let items = fetch_domain_recipients(&mock.client, "example.com", 0).unwrap();
+
+        let reqs = mock.finish();
+        assert_eq!(items.len(), 1);
+        assert_eq!(reqs.last().unwrap().path(), "/domains/dom-1/recipients");
     }
 }
