@@ -557,7 +557,8 @@ mod tests {
         let err = update_template(&mock.client, "t-1", TemplateFields::default(), false);
 
         assert!(mock.finish().is_empty());
-        assert!(err.is_err());
+        let msg = err.unwrap_err().to_string();
+        assert!(msg.contains("nothing to update"), "got {msg}");
     }
 
     #[test]
