@@ -114,8 +114,8 @@ mailersend auth logout
 You can keep more than one profile:
 
 ```bash
-mailersend profile add --name staging
-mailersend profile add --name production
+mailersend profile add staging --token mlsn_staging_token
+mailersend profile add production --token mlsn_production_token
 mailersend profile list
 mailersend profile switch staging
 ```
@@ -133,6 +133,8 @@ You can also set the API token with an environment variable:
 ```bash
 export MAILERSEND_API_TOKEN="mlsn.your_token_here"
 ```
+
+Token resolution order: `MAILERSEND_API_TOKEN` env var > `--profile` flag > active profile > the first profile by name when no profile is active. Inside a profile, an API token is used before an OAuth token.
 
 ## Global flags
 
@@ -153,22 +155,33 @@ Start the interactive TUI dashboard:
 mailersend dashboard
 ```
 
-The dashboard gives you a lazygit-style interface with vim keybindings. Use the sidebar to move between domains, activity, analytics, messages, and suppressions. Press `?` for help. Press `q` to quit.
+The dashboard gives you a lazygit-style interface with vim keybindings. Use the sidebar, or the keys `1` to `7`, to move between domains, activity, analytics, messages, suppressions, templates and the email log. Press `?` for help. Press `q` to quit.
 
 ## Commands
 
 ### Email
+
+Addresses take `email` or `"Name <email>"`. `--to`, `--cc` and `--bcc` can be repeated or comma-separated: up to 50 to, 10 cc and 10 bcc.
 
 ```bash
 # Send an email
 mailersend email send \
   --from "sender@yourdomain.com" \
   --from-name "Sender Name" \
-  --to "recipient@example.com" \
-  --to-name "Recipient" \
+  --to "Recipient <recipient@example.com>" \
   --subject "Hello" \
   --text "Plain text body" \
   --html "<h1>HTML body</h1>"
+
+# Several recipients, cc, bcc and reply-to
+mailersend email send \
+  --from "sender@yourdomain.com" \
+  --to "ann@example.com,Bob <bob@example.com>" \
+  --cc "carol@example.com" \
+  --bcc "audit@yourdomain.com" \
+  --reply-to "support@yourdomain.com" --reply-to-name "Support" \
+  --subject "Hello" \
+  --text "Body"
 
 # Send from a file
 mailersend email send \
@@ -178,28 +191,81 @@ mailersend email send \
   --html-file ./newsletter.html \
   --text-file ./newsletter.txt
 
-# Send using a template
+# Send using a template, personalized for every recipient
 mailersend email send \
   --from "sender@yourdomain.com" \
   --to "recipient@example.com" \
-  --template-id "x2p0347z969lzdrn"
+  --template-id "x2p0347z969lzdrn" \
+  --var name=Ann --var plan=Pro
 
-# Schedule an email (unix timestamp)
+# Different values per recipient
+mailersend email send \
+  --from "sender@yourdomain.com" \
+  --to "ann@example.com,bob@example.com" \
+  --subject "Hi {{name}}" \
+  --text "Hi {{name}}" \
+  --personalization-file ./personalization.json
+
+# Attachments and inline images (<img src="cid:logo">)
+mailersend email send \
+  --from "sender@yourdomain.com" \
+  --to "recipient@example.com" \
+  --subject "Invoice" \
+  --html '<img src="cid:logo"><p>Your invoice</p>' \
+  --attach ./invoice.pdf \
+  --inline logo=./logo.png
+
+# Schedule an email (ISO 8601 or unix timestamp, up to 72 hours ahead)
 mailersend email send \
   --from "sender@yourdomain.com" \
   --to "recipient@example.com" \
   --subject "Scheduled" \
   --text "This is scheduled" \
-  --send-at 1735689600
+  --send-at 2026-12-01T10:00:00Z
 
-# With tracking and tags
+# Tracking on or off (default: the domain setting), and tags
 mailersend email send \
   --from "sender@yourdomain.com" \
   --to "recipient@example.com" \
   --subject "Tracked" \
   --text "Body" \
-  --track-opens --track-clicks \
+  --track-clicks --track-opens=false \
   --tags "campaign,welcome"
+
+# Headers, threading and more
+mailersend email send \
+  --from "sender@yourdomain.com" \
+  --to "recipient@example.com" \
+  --subject "Re: Order 1234" \
+  --text "Body" \
+  --header "X-Order-Id: 1234" \
+  --in-reply-to "<abc@yourdomain.com>" \
+  --references "<abc@yourdomain.com>" \
+  --language de \
+  --list-unsubscribe "<mailto:unsubscribe@yourdomain.com>" \
+  --precedence-bulk=false
+
+# Send a complete request body as documented for POST /v1/email
+mailersend email send --json-file ./email.json
+```
+
+`email send` prints a warning when the API reports suppressed recipients, and exits with code 1 when all recipients are suppressed and nothing is sent.
+
+### Email log
+
+```bash
+# Emails sent from a domain, newest first (default: the last 7 days)
+mailersend email list --domain yourdomain.com
+mailersend email list --domain yourdomain.com --date-from 2026-11-01 --date-to 2026-11-30 --limit 100
+
+# Filters
+mailersend email list --domain yourdomain.com --status delivered,rejected --interaction opened
+mailersend email list --domain yourdomain.com --recipient ann@example.com
+mailersend email list --domain yourdomain.com --subject "Order" --tag receipt
+mailersend email list --domain yourdomain.com --template-id <template_id> --message-id <message_id>
+
+# One email with its content and activity
+mailersend email get <email_id>
 ```
 
 ### Bulk Email
@@ -208,8 +274,11 @@ mailersend email send \
 # Send bulk email from a JSON file
 mailersend bulk-email send --file emails.json
 
-# Check bulk email status
+# Check bulk email status: validation errors and suppressed recipients
 mailersend bulk-email status <bulk_email_id>
+
+# Wait until the bulk send is completed or failed (gives up after 30 minutes)
+mailersend bulk-email status <bulk_email_id> --wait
 ```
 
 The JSON file contains an array of email objects:
@@ -243,6 +312,7 @@ mailersend domain get yourdomain.com
 
 # Add a new domain
 mailersend domain add --name yourdomain.com
+mailersend domain add --name yourdomain.com --return-path-subdomain mta --custom-tracking-subdomain email --inbound-routing-subdomain inbound
 
 # Show DNS records
 mailersend domain dns yourdomain.com
@@ -251,7 +321,18 @@ mailersend domain dns yourdomain.com
 mailersend domain verify yourdomain.com
 
 # Update domain settings
-mailersend domain update-settings yourdomain.com --track-clicks --track-opens
+mailersend domain update-settings yourdomain.com --track-clicks --track-opens=false
+
+# Unsubscribe link text
+mailersend domain update-settings yourdomain.com \
+  --track-unsubscribe \
+  --track-unsubscribe-html '<p><a href="{{unsubscribe}}">Unsubscribe</a></p>' \
+  --track-unsubscribe-html-enabled \
+  --track-unsubscribe-plain 'Unsubscribe: {{unsubscribe}}' \
+  --track-unsubscribe-plain-enabled
+
+# Recipients of a domain
+mailersend domain recipients yourdomain.com --limit 20
 
 # Delete a domain
 mailersend domain delete yourdomain.com
@@ -279,6 +360,7 @@ mailersend recipient delete <recipient_id>
 # List identities
 mailersend identity list --limit 10
 mailersend identity list --domain yourdomain.com
+mailersend identity list --query support@ --order-by created_at --order desc
 
 # Create an identity
 mailersend identity create \
@@ -292,6 +374,9 @@ mailersend identity get support@yourdomain.com
 
 # Update an identity
 mailersend identity update <id> --name "Customer Support"
+
+# Resend the verification email (by ID or email)
+mailersend identity resend support@yourdomain.com
 
 # Delete an identity
 mailersend identity delete <id>
@@ -307,6 +392,17 @@ mailersend template list --limit 10 --domain yourdomain.com
 # Get template details
 mailersend template get <template_id>
 
+# Create a template from HTML and plain text
+mailersend template create \
+  --name "Welcome" \
+  --html-file ./welcome.html \
+  --text-file ./welcome.txt \
+  --domain yourdomain.com \
+  --tags welcome
+
+# Update a template created through the API
+mailersend template update <template_id> --html-file ./welcome.html --auto-generate
+
 # Delete a template
 mailersend template delete <template_id>
 ```
@@ -317,12 +413,17 @@ mailersend template delete <template_id>
 # List webhooks
 mailersend webhook list --domain yourdomain.com
 
-# Create a webhook
+# Only webhooks with payload version 1
+mailersend webhook list --domain yourdomain.com --version 1
+
+# Create a webhook (always payload version 2)
 mailersend webhook create \
   --domain yourdomain.com \
   --name "My Webhook" \
   --url "https://example.com/webhook" \
-  --events "activity.sent,activity.delivered"
+  --events "activity.sent,activity.delivered" \
+  --enabled=false \
+  --editable
 
 # Get webhook details
 mailersend webhook get <webhook_id>
@@ -332,19 +433,27 @@ mailersend webhook update <webhook_id> --name "Updated Webhook"
 
 # Delete a webhook
 mailersend webhook delete <webhook_id>
+
+# Move version 1 webhooks to version 2
+mailersend webhook upgrade --all --dry-run
+mailersend webhook upgrade --all
+mailersend webhook upgrade <webhook_id>
 ```
+
+Version 1 webhooks stopped working on December 1, 2026. Version 2 changes the payload format, so update the receiving endpoint before you upgrade.
 
 ### Messages
 
 ```bash
 # List messages
 mailersend message list --limit 10
+mailersend message list --domain yourdomain.com
 
 # Get message details
 mailersend message get <message_id>
 
 # List scheduled messages
-mailersend message scheduled list --domain yourdomain.com
+mailersend message scheduled list --domain yourdomain.com --status scheduled
 
 # Get scheduled message
 mailersend message scheduled get <message_id>
@@ -356,8 +465,9 @@ mailersend message scheduled delete <message_id>
 ### Activity
 
 ```bash
-# List activity for a domain
+# List activity for a domain (default: the last 7 days)
 mailersend activity list --domain yourdomain.com
+mailersend activity list --domain yourdomain.com --date-from 2026-11-01 --date-to 2026-11-30 --event opened,clicked
 
 # Get activity details
 mailersend activity get <activity_id>
@@ -367,7 +477,8 @@ mailersend activity get <activity_id>
 
 ```bash
 # Analytics by date
-mailersend analytics date --domain yourdomain.com --date-from 2025-01-01 --date-to 2025-01-31
+mailersend analytics date --domain yourdomain.com --date-from 2025-01-01 --date-to 2025-01-31 --event sent,delivered,opened
+mailersend analytics date --date-from 2025-01-01 --date-to 2025-03-31 --event sent --group-by weeks --tags welcome
 
 # Analytics by country
 mailersend analytics country --domain yourdomain.com --date-from 2025-01-01 --date-to 2025-01-31
@@ -397,6 +508,9 @@ mailersend suppression blocklist list --domain yourdomain.com
 # Add to blocklist (by recipient email)
 mailersend suppression blocklist add --domain yourdomain.com --recipients "spam@example.com"
 
+# Add to the account-wide blocklist (no domain)
+mailersend suppression blocklist add --recipients "spam@example.com"
+
 # Add to blocklist (by pattern)
 mailersend suppression blocklist add --domain yourdomain.com --patterns "*@spamdomain.com"
 
@@ -414,6 +528,8 @@ mailersend suppression blocklist delete --all --domain yourdomain.com
 
 ### Inbound Routes
 
+Filters take `COMPARER:VALUE`, and `HEADER:COMPARER:VALUE` for `match_header`. Comparers: `equal`, `not-equal`, `contains`, `not-contains`, `starts-with`, `ends-with`, `not-starts-with`, `not-ends-with`. Up to 5 of each.
+
 ```bash
 # List inbound routes
 mailersend inbound list --domain yourdomain.com --limit 10
@@ -423,15 +539,36 @@ mailersend inbound create \
   --domain yourdomain.com \
   --name "My Inbound Route" \
   --match-filter-type match_all \
-  --inbound-domain yourdomain.com \
+  --inbound-domain inbound.yourdomain.com \
   --inbound-priority 0 \
   --catch-filter-type catch_all \
+  --forwards "https://example.com/inbound"
+
+# Catch some recipients, match some senders, drop attachments
+mailersend inbound create \
+  --domain yourdomain.com \
+  --name "Support" \
+  --inbound-domain inbound.yourdomain.com \
+  --catch-filter-type catch_recipient \
+  --catch-filter equal:support --catch-filter starts-with:help \
+  --catch-type one \
+  --match-filter-type match_sender \
+  --match-filter ends-with:@customer.com \
+  --include-attachments=false \
+  --forwards "email:team@yourdomain.com,webhook:https://example.com/inbound"
+
+# Use the MailerSend address only, without an inbound domain
+mailersend inbound create \
+  --domain yourdomain.com \
+  --name "Plain" \
+  --domain-enabled=false \
+  --match-filter-type match_all \
   --forwards "https://example.com/inbound"
 
 # Get route details
 mailersend inbound get <route_id>
 
-# Update a route
+# Update a route; flags you leave out keep their stored values
 mailersend inbound update <route_id> --name "Updated Route"
 
 # Delete a route
@@ -447,11 +584,14 @@ mailersend token list --limit 10
 # Get token details
 mailersend token get <token_id>
 
-# Create a token
+# Create a token (mailersend token create --help lists every scope)
 mailersend token create \
   --name "My Token" \
   --domain yourdomain.com \
   --scopes "email_full,domains_read"
+
+# A token not tied to one domain
+mailersend token create --name "Account Token" --scopes "analytics_read"
 
 # Update token name
 mailersend token update <token_id> --name "Renamed Token"
@@ -475,6 +615,7 @@ mailersend user get <user_id>
 
 # Update a user
 mailersend user update <user_id> --role admin
+mailersend user update <user_id> --role admin --requires-periodic-password-change
 
 # Delete a user
 mailersend user delete <user_id>
@@ -488,6 +629,7 @@ mailersend user invite list
 
 # Create an invite
 mailersend user invite create --email "newuser@example.com" --role "custom"
+mailersend user invite create --email "newuser@example.com" --role "Admin" --requires-periodic-password-change
 
 # Get invite details
 mailersend user invite get <invite_id>
@@ -523,7 +665,15 @@ mailersend smtp delete <smtp_user_id> --domain yourdomain.com
 ### API Quota
 
 ```bash
+# Daily request quota, used, remaining and when it resets
 mailersend quota
+```
+
+### Account
+
+```bash
+# Plan, email usage, rate limits, resource limits and add-ons
+mailersend account
 ```
 
 ### Email Verification
@@ -540,6 +690,21 @@ mailersend verification status <verification_id>
 
 # List verification lists
 mailersend verification list list
+
+# Create a list and start verifying it right away
+mailersend verification list create --name "Newsletter" --emails-file ./emails.txt --verify
+
+# Add emails to an existing list
+mailersend verification list create --list-id <list_id> --emails "a@example.com,b@example.com"
+
+# Start verification and wait until it finishes
+mailersend verification list verify <list_id> --wait
+
+# List details, with the emails and their results
+mailersend verification list get <list_id> --detailed --page 1 --limit 100
+
+# Results, filtered by result
+mailersend verification list results <list_id> --status valid,role_based
 ```
 
 ### SMS
@@ -550,6 +715,10 @@ mailersend verification list list
 
 ```bash
 mailersend sms send --from "+1234567890" --to "+0987654321" --text "Hello from CLI"
+
+# Personalized ({{ name }} in the text)
+mailersend sms send --from "+1234567890" --to "+0987654321" --text "Hi {{ name }}" --var name=Ann
+mailersend sms send --from "+1234567890" --to "+0987654321,+1987654321" --text "Hi {{ name }}" --personalization-file ./sms-personalization.json
 ```
 
 #### SMS Messages
@@ -564,12 +733,16 @@ mailersend sms message get <message_id>
 ```bash
 mailersend sms activity list --limit 10
 mailersend sms activity list --sms-number-id <id> --date-from 2025-01-01 --date-to 2025-12-31
+
+# Filter by status: processed, queued, sent, delivered, failed
+mailersend sms activity list --status delivered,failed
 ```
 
 #### SMS Phone Numbers
 
 ```bash
 mailersend sms number list --limit 10
+mailersend sms number list --paused
 mailersend sms number get <number_id>
 mailersend sms number update <number_id> --paused
 mailersend sms number update <number_id> --paused=false
@@ -580,20 +753,31 @@ mailersend sms number delete <number_id>
 
 ```bash
 mailersend sms recipient list --limit 10
+mailersend sms recipient list --sms-number-id <id>
 mailersend sms recipient get <recipient_id>
 mailersend sms recipient update <recipient_id> --status opt_out
 ```
 
 #### SMS Inbound Routes
 
+Filter comparers: `equal`, `not-equal`, `contains`, `not-contains`, `starts-with`, `ends-with`, `not-starts-with`, `not-ends-with`. Set `--filter-comparer` and `--filter-value` together.
+
 ```bash
 mailersend sms inbound list --limit 10
+mailersend sms inbound list --sms-number-id <id> --enabled=true
 mailersend sms inbound create \
   --sms-number-id <id> \
   --name "My SMS Route" \
   --forward-url "https://example.com/sms-hook"
+mailersend sms inbound create \
+  --sms-number-id <id> \
+  --name "Stop keywords" \
+  --forward-url "https://example.com/sms-hook" \
+  --filter-comparer starts-with \
+  --filter-value STOP
 mailersend sms inbound get <route_id>
 mailersend sms inbound update <route_id> --name "Updated SMS Route"
+mailersend sms inbound update <route_id> --enabled=false
 mailersend sms inbound delete <route_id>
 ```
 
@@ -609,6 +793,83 @@ mailersend sms webhook create \
 mailersend sms webhook get <webhook_id>
 mailersend sms webhook update <webhook_id> --name "Updated SMS Webhook"
 mailersend sms webhook delete <webhook_id>
+```
+
+### DMARC Monitoring
+
+A monitor is addressed by its ID or by its domain name.
+
+```bash
+# List, create, update and delete monitors
+mailersend dmarc list
+mailersend dmarc create --domain yourdomain.com
+mailersend dmarc update yourdomain.com --wanted-record "v=DMARC1; p=none; rua=mailto:dmarc@yourdomain.com"
+mailersend dmarc delete yourdomain.com
+
+# Aggregated report, one row per sending IP (* marks favorites)
+mailersend dmarc report yourdomain.com --date-from 2026-11-01 --date-to 2026-11-30
+
+# Detailed reports for one IP
+mailersend dmarc ip-report yourdomain.com 192.0.2.1
+
+# Organizations that sent reports (default: the last 7 days)
+mailersend dmarc sources yourdomain.com --status rejected
+
+# Favorite IPs
+mailersend dmarc favorite yourdomain.com 192.0.2.1
+mailersend dmarc unfavorite yourdomain.com 192.0.2.1
+```
+
+### Blocklist Monitoring
+
+```bash
+# List monitors and get one with its hits (or the IPs of a range)
+mailersend blocklist-monitor list
+mailersend blocklist-monitor get <monitor_id>
+
+# Watch a domain, an IP or a CIDR range
+mailersend blocklist-monitor create --address yourdomain.com --notify-email alerts@yourdomain.com
+mailersend blocklist-monitor create --address 192.0.2.0/30 --name "Dedicated IPs" --notify-url https://example.com/hook
+
+# Update and delete
+mailersend blocklist-monitor update <monitor_id> --notify=false
+mailersend blocklist-monitor delete <monitor_id>
+```
+
+### WhatsApp
+
+> WhatsApp commands need the WhatsApp add-on and a connected sender.
+
+```bash
+# Templates (only approved ones can be sent)
+mailersend whatsapp template list --status approved
+mailersend whatsapp template get <template_id>
+
+# Send a template to up to 10 recipients
+mailersend whatsapp send \
+  --from 15550001234 \
+  --to +48600000001 \
+  --template-id <template_id> \
+  --body-var John --body-var "December 31"
+
+# Media header, URL button, or a personalization file for named variables
+mailersend whatsapp send --from 15550001234 --to +48600000001 --template-id <template_id> \
+  --header-media https://example.com/invoice.pdf --header-filename invoice.pdf --button-var order-1234
+mailersend whatsapp send --from 15550001234 --to +48600000001 --template-id <template_id> \
+  --personalization-file ./whatsapp-personalization.json
+
+# Sent messages, per-recipient items and delivery events (kept for 7 days)
+mailersend whatsapp message list
+mailersend whatsapp message get <message_id>
+mailersend whatsapp item list --message-id <message_id> --status delivered,read
+mailersend whatsapp item get <item_id>
+mailersend whatsapp activity list --message-id <message_id> --type failed
+
+# Received messages and recipients
+mailersend whatsapp inbound list --type text
+mailersend whatsapp inbound get <inbound_message_id>
+mailersend whatsapp recipient list --status active
+mailersend whatsapp recipient get <recipient_id>
 ```
 
 ## Domain name resolution
@@ -644,6 +905,8 @@ mailersend domain list --json | jq '.[].name'
 # Extract an ID
 mailersend identity create --domain yourdomain.com --name "Test" --email "test@yourdomain.com" --json | jq -r '.data.id'
 ```
+
+`-v` writes the HTTP trace to stderr, so `--json -v` still gives valid JSON on stdout. Warnings, like a deprecated API version, also go to stderr.
 
 ## License
 
