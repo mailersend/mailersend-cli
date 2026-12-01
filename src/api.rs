@@ -155,8 +155,15 @@ fn on_transport(method: &str, kind: ureq::ErrorKind) -> bool {
         )
 }
 
-static DEPRECATION_WARNED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+/// The first deprecation warning of this run. The client only stores it:
+/// printing from here would draw over the dashboard while it owns the
+/// screen. `cli::run` prints it once the command is done.
+static DEPRECATION: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Takes the stored deprecation warning, if a response carried one.
+pub fn take_deprecation_warning() -> Option<String> {
+    DEPRECATION.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
 
 /// The API sends Deprecation, Sunset and Link for 90 days before a version
 /// is retired. Warn once per run, on stderr, so stdout stays clean.
@@ -314,9 +321,10 @@ impl Client {
             }
 
             if let Some(w) = deprecation_warning(&headers) {
-                if !DEPRECATION_WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                    crate::output::warn(&w);
-                }
+                DEPRECATION
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get_or_insert(w);
             }
 
             if status >= 400 {
@@ -574,6 +582,9 @@ mod tests {
         let body = mock.client.get("/domains/d1").unwrap();
         mock.finish();
         assert_eq!(body, json!({"data": {"id": "d1"}}));
+        let w = take_deprecation_warning().expect("warning is kept for later");
+        assert!(w.contains("Wed, 01 Dec 2027"), "{w}");
+        assert!(take_deprecation_warning().is_none(), "taken once");
     }
 
     #[test]

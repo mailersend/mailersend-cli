@@ -104,8 +104,10 @@ pub struct View {
 
 impl View {
     pub fn new() -> Self {
+        let mut table = Table::new(columns(), EMPTY);
+        table.set_loading(true);
         Self {
-            table: Table::new(columns(), EMPTY),
+            table,
             detail: DetailPanel::new(),
             items: Vec::new(),
             domains: Vec::new(),
@@ -332,5 +334,16 @@ mod tests {
         assert_eq!(v.domain_id().as_deref(), Some("b"));
         assert!(matches!(v.handle_key(KeyCode::Right), KeyResult::Fetch));
         assert_eq!(v.domain_id().as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn starts_in_loading_state() {
+        let v = View::new();
+        assert!(v.loading);
+        assert!(v
+            .table
+            .lines()
+            .iter()
+            .all(|l| !l.to_string().contains(EMPTY)));
     }
 }

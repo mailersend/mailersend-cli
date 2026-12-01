@@ -176,6 +176,11 @@ pub fn run() -> i32 {
         }
     };
 
+    // After the command, so the dashboard has given the screen back.
+    if let Some(w) = crate::api::take_deprecation_warning() {
+        crate::output::warn(&w);
+    }
+
     match result {
         Ok(()) => 0,
         Err(err) => {

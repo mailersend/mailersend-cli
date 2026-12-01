@@ -260,6 +260,7 @@ impl App {
             ViewType::Emails => {
                 self.emails.loading = true;
                 self.emails.loading_domains = true;
+                self.emails.table.set_loading(true);
                 self.spawn(|c| Msg::EmailDomains(views::activity::fetch_domains(c)));
             }
         }
