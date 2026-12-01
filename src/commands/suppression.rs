@@ -394,6 +394,20 @@ fn add(
     Ok(())
 }
 
+/// Account-wide blocklist entries have no domain; an empty `domain_id` is
+/// rejected by the API, so it is left out when there is no domain.
+fn delete_body(domain_id: Option<String>, ids: Vec<String>, all: bool) -> Value {
+    let mut body = if all {
+        json!({ "all": true })
+    } else {
+        json!({ "ids": ids })
+    };
+    if let Some(d) = domain_id {
+        body["domain_id"] = json!(d);
+    }
+    body
+}
+
 fn delete(
     ctx: &Ctx,
     stype: &str,
@@ -408,16 +422,11 @@ fn delete(
         bail!("provide --ids or --all");
     }
 
-    let mut domain_id = String::new();
-    if let Some(domain) = domain {
-        domain_id = resolve_domain_id(&client, &domain)?;
-    }
-
-    let body = if all {
-        json!({ "domain_id": domain_id, "all": true })
-    } else {
-        json!({ "domain_id": domain_id, "ids": ids })
+    let domain_id = match domain.filter(|d| !d.is_empty()) {
+        Some(d) => Some(resolve_domain_id(&client, &d)?),
+        None => None,
     };
+    let body = delete_body(domain_id, ids, all);
 
     client.request(
         "DELETE",
@@ -530,6 +539,18 @@ mod tests {
         assert_eq!(
             body,
             json!({"domain_id": "dom-1", "patterns": ["*@spam.test"]})
+        );
+    }
+
+    #[test]
+    fn delete_body_leaves_out_missing_domain() {
+        assert_eq!(
+            delete_body(None, vec!["a".into(), "b".into()], false),
+            json!({"ids": ["a", "b"]})
+        );
+        assert_eq!(
+            delete_body(Some("dom-1".into()), vec![], true),
+            json!({"all": true, "domain_id": "dom-1"})
         );
     }
 }
