@@ -147,3 +147,11 @@ impl Mock {
 pub fn empty_page() -> Value {
     serde_json::json!({ "data": [], "links": { "next": null }, "meta": {} })
 }
+
+pub fn ctx(json: bool) -> crate::cli::Ctx {
+    crate::cli::Ctx {
+        profile: None,
+        verbose: false,
+        json,
+    }
+}

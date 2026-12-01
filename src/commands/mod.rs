@@ -7,6 +7,7 @@ pub mod bulkemail;
 pub mod dmarc;
 pub mod domain;
 pub mod email;
+pub mod email_send;
 pub mod identity;
 pub mod inbound;
 pub mod message;

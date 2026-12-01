@@ -28,6 +28,11 @@ pub fn error(msg: &str) {
     eprintln!("{}", paint("91", msg));
 }
 
+/// Yellow — warnings (stderr).
+pub fn warn(msg: &str) {
+    eprintln!("{}", paint("93", msg));
+}
+
 /// Bright black (gray) — dim text.
 pub fn dim(text: &str) -> String {
     paint("90", text)
