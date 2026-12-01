@@ -12,8 +12,7 @@ pub const OAUTH_TOKEN_URL: &str = "https://app.mailersend.com/oauth/token";
 pub const OAUTH_SCOPES: &str = "email_full tokens_full webhooks_full templates_full inbounds_full \
      domains_full activity_full analytics_full suppressions_full sms_full \
      email_verification_full recipients_full sender_identity_full \
-     smtp_users_full users_full dmarc_monitoring_full blocklist_monitoring_full \
-     whatsapp_full";
+     smtp_users_full users_full dmarc_monitoring_full blocklist_monitoring_full";
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Profile {
@@ -210,15 +209,12 @@ mod scope_tests {
     use super::OAUTH_SCOPES;
 
     #[test]
-    fn oauth_scopes_cover_monitoring_and_whatsapp() {
+    fn oauth_scopes_cover_monitoring() {
         let scopes: Vec<&str> = OAUTH_SCOPES.split_whitespace().collect();
-        for s in [
-            "dmarc_monitoring_full",
-            "blocklist_monitoring_full",
-            "whatsapp_full",
-        ] {
+        for s in ["dmarc_monitoring_full", "blocklist_monitoring_full"] {
             assert!(scopes.contains(&s), "missing {s}");
         }
-        assert_eq!(scopes.len(), 18);
+        let unique: std::collections::BTreeSet<&str> = scopes.iter().copied().collect();
+        assert_eq!(unique.len(), scopes.len(), "a scope is listed twice");
     }
 }
