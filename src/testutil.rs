@@ -93,6 +93,15 @@ impl Mock {
     where
         F: Fn(&str) -> Value + Send + 'static,
     {
+        Self::scripted(move |cap| Reply::json(respond(cap.path())))
+    }
+
+    /// Answers each request with whatever `respond` returns for it, with
+    /// any status and headers. The client gets a 1 ms backoff unit.
+    pub fn scripted<F>(respond: F) -> Self
+    where
+        F: Fn(&Captured) -> Reply + Send + 'static,
+    {
         let server = Arc::new(tiny_http::Server::http("127.0.0.1:0").expect("bind mock"));
         let base = format!("http://{}", server.server_addr().to_ip().expect("ip addr"));
         let (tx, rx) = mpsc::channel();
@@ -106,19 +115,23 @@ impl Mock {
                     url: req.url().to_string(),
                     body,
                 };
-                let resp_body = respond(cap.path());
+                let reply = respond(&cap);
                 let _ = tx.send(cap);
-                let resp = tiny_http::Response::from_string(resp_body.to_string()).with_header(
-                    tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..])
-                        .expect("header"),
-                );
+                let mut resp =
+                    tiny_http::Response::from_string(reply.body).with_status_code(reply.status);
+                for (k, v) in reply.headers {
+                    resp = resp.with_header(
+                        tiny_http::Header::from_bytes(k.as_bytes(), v.as_bytes()).expect("header"),
+                    );
+                }
                 let _ = req.respond(resp);
             }
         });
         let client = {
             let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             std::env::set_var("MAILERSEND_API_BASE_URL", &base);
-            let client = Client::new("test-token".into(), false);
+            let client = Client::new("test-token".into(), false)
+                .with_backoff_unit(std::time::Duration::from_millis(1));
             std::env::remove_var("MAILERSEND_API_BASE_URL");
             client
         };
@@ -140,6 +153,35 @@ impl Mock {
         self.server.unblock();
         let _ = self.handle.join();
         self.rx.try_iter().collect()
+    }
+}
+
+/// A scripted response.
+pub struct Reply {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: String,
+}
+
+impl Reply {
+    pub fn json(body: Value) -> Self {
+        Reply {
+            status: 200,
+            headers: vec![("Content-Type".into(), "application/json".into())],
+            body: body.to_string(),
+        }
+    }
+
+    pub fn status(status: u16, body: Value) -> Self {
+        Reply {
+            status,
+            ..Reply::json(body)
+        }
+    }
+
+    pub fn header(mut self, name: &str, value: &str) -> Self {
+        self.headers.push((name.into(), value.into()));
+        self
     }
 }
 

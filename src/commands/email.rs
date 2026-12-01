@@ -37,7 +37,7 @@ so for long histories narrow the date range."
         /// end date as YYYY-MM-DD or unix timestamp (default: now)
         #[arg(long, default_value = "")]
         date_to: String,
-        /// maximum number of emails to return (0 = up to 2500)
+        /// maximum number of emails to return (0 = up to 10000)
         #[arg(long, default_value_t = 25)]
         limit: u64,
         /// filter by status, comma-separated (queued, sent, rejected, delivered)
@@ -104,8 +104,8 @@ impl ListFilter {
     }
 }
 
-// /emails serves pages 1 to 100 only; 100 pages of 25 rows.
-const MAX_EMAILS: u64 = 2500;
+// /emails serves pages 1 to 100 only; 100 pages of 100 rows.
+const MAX_EMAILS: u64 = 10_000;
 
 pub fn run(ctx: &Ctx, cmd: Cmd) -> Result<()> {
     let client = ctx.client()?;

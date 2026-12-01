@@ -92,7 +92,7 @@ the API's personalization array."
 /// Paging and date window shared by the lists.
 #[derive(Args, Default)]
 struct Window {
-    /// maximum number of rows to return (0 = up to 2500)
+    /// maximum number of rows to return (0 = up to 10000)
     #[arg(long, default_value_t = 25)]
     limit: u64,
     /// start date as YYYY-MM-DD or unix timestamp
@@ -228,7 +228,7 @@ enum RecipientSub {
         /// phone number
         #[arg(long, default_value = "")]
         phone_number: String,
-        /// maximum number of rows to return (0 = up to 2500)
+        /// maximum number of rows to return (0 = up to 10000)
         #[arg(long, default_value_t = 25)]
         limit: u64,
     },
@@ -256,7 +256,7 @@ enum TemplateSub {
         /// language, e.g. en_US
         #[arg(long, default_value = "")]
         language: String,
-        /// maximum number of rows to return (0 = up to 2500)
+        /// maximum number of rows to return (0 = up to 10000)
         #[arg(long, default_value_t = 25)]
         limit: u64,
     },
@@ -462,8 +462,8 @@ pub fn run(ctx: &Ctx, cmd: Cmd) -> Result<()> {
     }
 }
 
-// Every WhatsApp list serves pages 1 to 100; 100 pages of 25 rows.
-const MAX_ROWS: u64 = 2500;
+// Every WhatsApp list serves pages 1 to 100; 100 pages of 100 rows.
+const MAX_ROWS: u64 = 10_000;
 
 fn fetch(client: &Client, path: &str, query: &[(&str, String)], limit: u64) -> Result<Vec<Value>> {
     let limit = if limit == 0 || limit > MAX_ROWS {
