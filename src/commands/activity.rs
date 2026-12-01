@@ -30,7 +30,10 @@ enum Sub {
         /// end date as YYYY-MM-DD or unix timestamp (required)
         #[arg(long, default_value = "")]
         date_to: String,
-        /// event types to filter (queued, sent, delivered, soft_bounced, hard_bounced, opened, clicked, unsubscribed, spam_complaints)
+        /// event types to filter, comma-separated: queued, sent, delivered, soft_bounced,
+        /// hard_bounced, deferred, opened, opened_unique, clicked, clicked_unique, unsubscribed,
+        /// spam_complaints, survey_opened, survey_submitted, suppressed (deferred and suppressed
+        /// need the Starter plan or higher)
         #[arg(long, value_delimiter = ',')]
         event: Vec<String>,
     },

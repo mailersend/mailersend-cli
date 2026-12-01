@@ -31,7 +31,9 @@ enum Sub {
         /// filter by tags
         #[arg(long, value_delimiter = ',')]
         tags: Vec<String>,
-        /// event types to retrieve (required, min 1): queued, sent, delivered, soft_bounced, hard_bounced, opened, clicked, unsubscribed, spam_complaints
+        /// event types to retrieve (required, min 1): queued, sent, delivered, soft_bounced,
+        /// hard_bounced, deferred, opened, opened_unique, clicked, clicked_unique, unsubscribed,
+        /// spam_complaints, survey_opened, survey_submitted, suppressed
         #[arg(long, value_delimiter = ',')]
         event: Vec<String>,
     },

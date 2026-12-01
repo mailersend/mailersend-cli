@@ -30,6 +30,14 @@ enum Sub {
         id: String,
     },
     /// Create an API token
+    #[command(long_about = "Create an API token.\n\n\
+Scopes: email_full, domains_read, domains_full, activity_read, activity_full, \
+analytics_read, analytics_full, tokens_full, webhooks_full, templates_full, \
+suppressions_read, suppressions_full, sms_full, sms_read, email_verification_read, \
+email_verification_full, inbounds_full, recipients_read, recipients_full, \
+sender_identity_read, sender_identity_full, users_read, users_full, smtp_users_read, \
+smtp_users_full, dmarc_monitoring_read, dmarc_monitoring_full, \
+blocklist_monitoring_read, blocklist_monitoring_full, whatsapp_read, whatsapp_full")]
     Create {
         /// token name (required)
         #[arg(long, default_value = "")]
@@ -37,7 +45,7 @@ enum Sub {
         /// domain name or ID (omit for a token not tied to one domain)
         #[arg(long, default_value = "")]
         domain: String,
-        /// token scopes (required)
+        /// token scopes, comma-separated (required; see --help for the list)
         #[arg(long, value_delimiter = ',')]
         scopes: Option<Vec<String>>,
     },
