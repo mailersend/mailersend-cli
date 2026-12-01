@@ -284,6 +284,7 @@ pub fn run(ctx: &Ctx, cmd: Cmd) -> Result<()> {
         } => {
             let from = prompt::require_arg(&from, "from", "Sender")?;
             let template_id = prompt::require_arg(&template_id, "template-id", "Template ID")?;
+            let to = prompt::require_slice_arg(&to, "to", "Recipients")?;
             let personalization = match personalization_file {
                 Some(path) => {
                     let raw = std::fs::read_to_string(&path)
