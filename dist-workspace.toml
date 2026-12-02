@@ -27,3 +27,7 @@ install-updater = false
 install-path = "CARGO_HOME"
 # `just release` (vesnik) publishes the GitHub Release with the notes; dist uploads to it
 create-release = false
+
+# dist 0.32.0 builds aarch64-apple-darwin on macos-14 by default, which GitHub retired
+[dist.github-custom-runners]
+aarch64-apple-darwin = "macos-15"
