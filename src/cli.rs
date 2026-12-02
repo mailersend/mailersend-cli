@@ -97,11 +97,20 @@ enum Command {
     Smtp(commands::smtp::Cmd),
     /// View API quota
     Quota(commands::quota::Cmd),
+    /// Show plan, usage and limits
+    Account(commands::account::Cmd),
+    /// Manage DMARC monitors and reports
+    Dmarc(commands::dmarc::Cmd),
+    /// Watch domains and IPs for blocklist hits
+    #[command(name = "blocklist-monitor")]
+    BlocklistMonitor(commands::blocklist_monitor::Cmd),
     /// Manage bulk email
     #[command(name = "bulk-email")]
     Bulkemail(commands::bulkemail::Cmd),
     /// Manage SMS
     Sms(commands::sms::Cmd),
+    /// Send WhatsApp templates and read WhatsApp data
+    Whatsapp(commands::whatsapp::Cmd),
     /// Generate shell completion scripts
     Completion {
         /// shell to generate completions for
@@ -150,8 +159,12 @@ pub fn run() -> i32 {
         Command::User(cmd) => commands::user::run(&ctx, cmd),
         Command::Smtp(cmd) => commands::smtp::run(&ctx, cmd),
         Command::Quota(cmd) => commands::quota::run(&ctx, cmd),
+        Command::Account(cmd) => commands::account::run(&ctx, cmd),
+        Command::Dmarc(cmd) => commands::dmarc::run(&ctx, cmd),
+        Command::BlocklistMonitor(cmd) => commands::blocklist_monitor::run(&ctx, cmd),
         Command::Bulkemail(cmd) => commands::bulkemail::run(&ctx, cmd),
         Command::Sms(cmd) => commands::sms::run(&ctx, cmd),
+        Command::Whatsapp(cmd) => commands::whatsapp::run(&ctx, cmd),
         Command::Completion { shell } => {
             let mut cmd = Root::command();
             clap_complete::generate(shell, &mut cmd, "mailersend", &mut std::io::stdout());
@@ -162,6 +175,11 @@ pub fn run() -> i32 {
             Ok(())
         }
     };
+
+    // After the command, so the dashboard has given the screen back.
+    if let Some(w) = crate::api::take_deprecation_warning() {
+        crate::output::warn(&w);
+    }
 
     match result {
         Ok(()) => 0,

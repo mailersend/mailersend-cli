@@ -74,6 +74,14 @@ pub const HELP_SECTIONS: [Section; 4] = [
                 key: "5",
                 desc: "suppressions",
             },
+            Binding {
+                key: "6",
+                desc: "templates",
+            },
+            Binding {
+                key: "7",
+                desc: "email log",
+            },
         ],
     },
     Section {

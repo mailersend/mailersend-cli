@@ -53,22 +53,6 @@ pub fn resolve_domain_id(client: &Client, id_or_name: &str) -> Result<String> {
     bail!("domain {id_or_name:?} not found")
 }
 
-/// Resolves a domain ID or hostname to a domain name. Values that contain a
-/// dot are returned as-is; IDs are looked up via the domains list.
-pub fn resolve_domain_name(client: &Client, id_or_name: &str) -> Result<String> {
-    if id_or_name.contains('.') {
-        return Ok(id_or_name.to_string());
-    }
-    let domains = api::fetch_all_paged(client, "/domains", &[], 0)
-        .map_err(|e| anyhow::anyhow!("failed to list domains for resolution: {e}"))?;
-    for d in &domains {
-        if jstr(d, "id") == id_or_name {
-            return Ok(jstr(d, "name"));
-        }
-    }
-    bail!("domain ID {id_or_name:?} not found")
-}
-
 /// Extracts a string field from a JSON object ("" when absent). Numbers are
 /// rendered with `to_string` so numeric IDs display cleanly.
 pub fn jstr(v: &Value, key: &str) -> String {

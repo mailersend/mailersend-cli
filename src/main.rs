@@ -4,6 +4,8 @@ mod commands;
 mod config;
 mod output;
 mod prompt;
+#[cfg(test)]
+mod testutil;
 mod tui;
 mod util;
 

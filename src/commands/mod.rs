@@ -1,9 +1,13 @@
+pub mod account;
 pub mod activity;
 pub mod analytics;
 pub mod auth;
+pub mod blocklist_monitor;
 pub mod bulkemail;
+pub mod dmarc;
 pub mod domain;
 pub mod email;
+pub mod email_send;
 pub mod identity;
 pub mod inbound;
 pub mod message;
@@ -18,3 +22,4 @@ pub mod token;
 pub mod user;
 pub mod verification;
 pub mod webhook;
+pub mod whatsapp;

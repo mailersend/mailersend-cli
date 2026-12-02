@@ -5,7 +5,7 @@ use serde_json::Value;
 use crate::api::{self, Client};
 use crate::cli::Ctx;
 use crate::output;
-use crate::util::{jstr, resolve_domain_name};
+use crate::util::{jstr, resolve_domain_id};
 
 #[derive(Args)]
 #[command(long_about = "List, view, and delete recipients.")]
@@ -47,29 +47,12 @@ pub fn run(ctx: &Ctx, cmd: Cmd) -> Result<()> {
     }
 }
 
-// The MailerSend API /recipients endpoint does not support domain_id
-// filtering, so we resolve the domain to a name and filter client-side by
-// email suffix. When filtering we must fetch all recipients (limit 0) and
-// trim afterward.
 fn fetch_recipients(client: &Client, limit: u64, domain: &str) -> Result<Vec<Value>> {
-    let mut suffix = String::new();
+    let mut query: Vec<(&str, String)> = Vec::new();
     if !domain.is_empty() {
-        let name = resolve_domain_name(client, domain)?;
-        suffix = format!("@{}", name.to_lowercase());
+        query.push(("domain_id", resolve_domain_id(client, domain)?));
     }
-
-    let fetch_limit = if suffix.is_empty() { limit } else { 0 };
-
-    let mut items = api::fetch_all_paged(client, "/recipients", &[], fetch_limit)?;
-
-    if !suffix.is_empty() {
-        items.retain(|r| jstr(r, "email").to_lowercase().ends_with(&suffix));
-        if limit > 0 && items.len() as u64 > limit {
-            items.truncate(limit as usize);
-        }
-    }
-
-    Ok(items)
+    api::fetch_all_paged(client, "/recipients", &query, limit)
 }
 
 fn list(ctx: &Ctx, limit: u64, domain: &str) -> Result<()> {
@@ -220,8 +203,15 @@ mod tests {
         );
     }
 
+    fn recipient_requests(paths: &[String]) -> Vec<&String> {
+        paths
+            .iter()
+            .filter(|p| p.starts_with("/recipients"))
+            .collect()
+    }
+
     #[test]
-    fn list_domain_filter_by_name() {
+    fn list_domain_filter_by_name_sends_domain_id() {
         let (mock, base) = Mock::start(RECIPIENTS, DOMAINS);
         let client = client_for(&base);
 
@@ -229,26 +219,54 @@ mod tests {
 
         let paths = mock.finish();
         assert!(
-            paths.iter().any(|p| p.starts_with("/recipients")),
-            "expected /recipients endpoint to be called"
+            paths.iter().any(|p| p.starts_with("/domains")),
+            "expected domain name to be resolved via /domains, got {paths:?}"
         );
-        let emails: Vec<String> = items.iter().map(|r| jstr(r, "email")).collect();
-        assert_eq!(emails, vec!["bob@test-sdk.com", "carol@test-sdk.com"]);
+        let reqs = recipient_requests(&paths);
+        assert_eq!(
+            reqs.len(),
+            1,
+            "expected one /recipients page, got {paths:?}"
+        );
+        assert!(
+            reqs[0].contains("domain_id=dom-2"),
+            "expected domain_id in query, got {}",
+            reqs[0]
+        );
+        // The API does the filtering, the CLI returns what it gets.
+        assert_eq!(items.len(), 4);
     }
 
     #[test]
-    fn list_domain_filter_by_id() {
+    fn list_domain_filter_by_id_skips_resolution() {
         let (mock, base) = Mock::start(RECIPIENTS, DOMAINS);
         let client = client_for(&base);
 
-        let items = fetch_recipients(&client, 0, "dom-2").unwrap();
+        fetch_recipients(&client, 0, "dom-2").unwrap();
 
         let paths = mock.finish();
         assert!(
-            paths.iter().any(|p| p.starts_with("/domains")),
-            "expected domain ID to be resolved via /domains"
+            paths.iter().all(|p| !p.starts_with("/domains")),
+            "a domain ID needs no /domains lookup, got {paths:?}"
         );
-        let emails: Vec<String> = items.iter().map(|r| jstr(r, "email")).collect();
-        assert_eq!(emails, vec!["bob@test-sdk.com", "carol@test-sdk.com"]);
+        let reqs = recipient_requests(&paths);
+        assert!(reqs[0].contains("domain_id=dom-2"), "got {}", reqs[0]);
+    }
+
+    #[test]
+    fn list_domain_filter_respects_limit() {
+        let (mock, base) = Mock::start(RECIPIENTS, DOMAINS);
+        let client = client_for(&base);
+
+        let items = fetch_recipients(&client, 2, "dom-2").unwrap();
+
+        let paths = mock.finish();
+        assert_eq!(items.len(), 2);
+        let reqs = recipient_requests(&paths);
+        assert!(
+            reqs[0].contains("limit=10"),
+            "limit should go to the API, not fetch everything, got {}",
+            reqs[0]
+        );
     }
 }

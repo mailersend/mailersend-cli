@@ -1,4 +1,4 @@
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, bail, Result};
 use clap::{Args, Subcommand};
 use serde_json::Value;
 
@@ -28,6 +28,9 @@ enum Sub {
     Status {
         /// bulk email ID
         bulk_email_id: String,
+        /// poll every 5 seconds until the state is completed or failed
+        #[arg(long)]
+        wait: bool,
     },
 }
 
@@ -35,7 +38,22 @@ pub fn run(ctx: &Ctx, cmd: Cmd) -> Result<()> {
     let client = ctx.client()?;
     match cmd.command {
         Sub::Send { file } => send(ctx, &client, &file),
-        Sub::Status { bulk_email_id } => status(ctx, &client, &bulk_email_id),
+        Sub::Status {
+            bulk_email_id,
+            wait,
+        } => {
+            let body = if wait {
+                wait_done(
+                    &client,
+                    &bulk_email_id,
+                    std::time::Duration::from_secs(5),
+                    WAIT_LIMIT,
+                )?
+            } else {
+                client.get(&format!("/bulk-email/{bulk_email_id}"))?
+            };
+            status(ctx, &body)
+        }
     }
 }
 
@@ -66,11 +84,38 @@ fn fmt_time(s: &str) -> String {
         .unwrap_or_else(|_| s.to_string())
 }
 
-fn status(ctx: &Ctx, client: &Client, bulk_email_id: &str) -> Result<()> {
-    let body = client.get(&format!("/bulk-email/{bulk_email_id}"))?;
+/// How long `status --wait` polls before giving up.
+const WAIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 
+/// Polls until the state is `completed` or `failed`, for at most `limit`.
+/// Progress goes to stderr so `--json` output stays clean.
+fn wait_done(
+    client: &Client,
+    id: &str,
+    every: std::time::Duration,
+    limit: std::time::Duration,
+) -> Result<Value> {
+    let start = std::time::Instant::now();
+    loop {
+        let body = client.get(&format!("/bulk-email/{id}"))?;
+        let state = jstr(&body["data"], "state");
+        if state == "completed" || state == "failed" {
+            return Ok(body);
+        }
+        if start.elapsed() >= limit {
+            bail!(
+                "timed out after {} minutes waiting for bulk email {id}; last state: {state}",
+                limit.as_secs() / 60
+            );
+        }
+        eprintln!("Waiting... (state: {state})");
+        std::thread::sleep(every);
+    }
+}
+
+fn status(ctx: &Ctx, body: &Value) -> Result<()> {
     if ctx.json {
-        return output::json(&body);
+        return output::json(body);
     }
 
     let d = body.get("data").cloned().unwrap_or(Value::Null);
@@ -106,5 +151,80 @@ fn status(ctx: &Ctx, client: &Client, bulk_email_id: &str) -> Result<()> {
     ];
 
     output::table(&["FIELD", "VALUE"], &rows);
+
+    // Keyed by request position (validation) or message ID (suppression).
+    for (title, key) in [
+        ("Validation errors", "validation_errors"),
+        ("Suppressed recipients", "suppressed_recipients"),
+    ] {
+        let v = &d[key];
+        let empty = v.is_null()
+            || v.as_object().is_some_and(|o| o.is_empty())
+            || v.as_array().is_some_and(|a| a.is_empty());
+        if !empty {
+            println!("\n{title}:\n{}", serde_json::to_string_pretty(v)?);
+        }
+    }
+    if jstr(&d, "state") == "failed" {
+        output::error("Bulk email failed.");
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    #[test]
+    fn wait_polls_until_completed() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c = calls.clone();
+        let mock = crate::testutil::Mock::start(move |_| {
+            let n = c.fetch_add(1, Ordering::SeqCst);
+            let state = if n < 2 { "queued" } else { "completed" };
+            json!({"data": {"id": "b-1", "state": state}})
+        });
+
+        let body = wait_done(
+            &mock.client,
+            "b-1",
+            std::time::Duration::from_millis(1),
+            WAIT_LIMIT,
+        )
+        .unwrap();
+
+        assert_eq!(body["data"]["state"], "completed");
+        let reqs = mock.finish();
+        assert_eq!(reqs.len(), 3);
+        assert!(reqs.iter().all(|r| r.path() == "/bulk-email/b-1"));
+    }
+
+    #[test]
+    fn status_prints_errors_without_failing() {
+        let body = json!({"data": {
+            "id": "b-1", "state": "failed",
+            "validation_errors": {"message.0": ["The from.email field is required."]},
+            "suppressed_recipients": null
+        }});
+        status(&crate::testutil::ctx(false), &body).unwrap();
+    }
+
+    #[test]
+    fn wait_gives_up_after_the_limit() {
+        let mock = crate::testutil::Mock::fixed(json!({"data": {"id": "b-1", "state": "queued"}}));
+
+        let err = wait_done(
+            &mock.client,
+            "b-1",
+            std::time::Duration::from_millis(1),
+            std::time::Duration::ZERO,
+        )
+        .unwrap_err();
+
+        mock.finish();
+        assert!(err.to_string().contains("last state: queued"), "got {err}");
+    }
 }

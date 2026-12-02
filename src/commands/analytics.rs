@@ -2,6 +2,7 @@ use anyhow::{bail, Result};
 use clap::{Args, Subcommand};
 use serde_json::Value;
 
+use crate::api::Client;
 use crate::cli::Ctx;
 use crate::output;
 use crate::util::{default_date_range, jint, jstr, resolve_domain_id};
@@ -31,7 +32,9 @@ enum Sub {
         /// filter by tags
         #[arg(long, value_delimiter = ',')]
         tags: Vec<String>,
-        /// event types to retrieve (required, min 1): queued, sent, delivered, soft_bounced, hard_bounced, opened, clicked, unsubscribed, spam_complaints
+        /// event types to retrieve (required, min 1): queued, sent, delivered, soft_bounced,
+        /// hard_bounced, deferred, opened, opened_unique, clicked, clicked_unique, unsubscribed,
+        /// spam_complaints, survey_opened, survey_submitted, suppressed
         #[arg(long, value_delimiter = ',')]
         event: Vec<String>,
     },
@@ -137,28 +140,20 @@ pub fn run(ctx: &Ctx, cmd: Cmd) -> Result<()> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn date(
-    ctx: &Ctx,
-    date_from: &str,
-    date_to: &str,
+/// Query shared by every analytics endpoint; only /analytics/date takes
+/// group_by and events.
+fn build_query(
+    client: &Client,
     domain: &str,
+    date_from: i64,
+    date_to: i64,
     group_by: &str,
     tags: &[String],
     events: &[String],
-) -> Result<()> {
-    if events.is_empty() {
-        bail!("missing required flag: --event\n\nExample:\n  mailersend-cli analytics date --date-from 2025-01-01 --date-to 2025-01-30 --event sent,delivered");
-    }
-
-    let (date_from, date_to) = default_date_range(date_from, date_to)?;
-
-    let client = ctx.client()?;
-
+) -> Result<Vec<(&'static str, String)>> {
     let mut query: Vec<(&str, String)> = Vec::new();
     if !domain.is_empty() {
-        let domain_id = resolve_domain_id(&client, domain)?;
-        query.push(("domain_id", domain_id));
+        query.push(("domain_id", resolve_domain_id(client, domain)?));
     }
     query.push(("date_from", date_from.to_string()));
     query.push(("date_to", date_to.to_string()));
@@ -171,7 +166,27 @@ fn date(
     for e in events {
         query.push(("event[]", e.clone()));
     }
+    Ok(query)
+}
 
+#[allow(clippy::too_many_arguments)]
+fn date(
+    ctx: &Ctx,
+    date_from: &str,
+    date_to: &str,
+    domain: &str,
+    group_by: &str,
+    tags: &[String],
+    events: &[String],
+) -> Result<()> {
+    if events.is_empty() {
+        bail!("missing required flag: --event\n\nExample:\n  mailersend analytics date --date-from 2025-01-01 --date-to 2025-01-30 --event sent,delivered");
+    }
+
+    let (date_from, date_to) = default_date_range(date_from, date_to)?;
+
+    let client = ctx.client()?;
+    let query = build_query(&client, domain, date_from, date_to, group_by, tags, events)?;
     let body = client.get_with("/analytics/date", &query)?;
 
     if ctx.json {
@@ -217,18 +232,7 @@ fn opens(
     let (date_from, date_to) = default_date_range(date_from, date_to)?;
 
     let client = ctx.client()?;
-
-    let mut query: Vec<(&str, String)> = Vec::new();
-    if !domain.is_empty() {
-        let domain_id = resolve_domain_id(&client, domain)?;
-        query.push(("domain_id", domain_id));
-    }
-    query.push(("date_from", date_from.to_string()));
-    query.push(("date_to", date_to.to_string()));
-    for t in tags {
-        query.push(("tags[]", t.clone()));
-    }
-
+    let query = build_query(&client, domain, date_from, date_to, "", tags, &[])?;
     let body = client.get_with(path, &query)?;
 
     if ctx.json {
@@ -248,4 +252,62 @@ fn opens(
 
     output::table(&[name_header, "COUNT"], &rows);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil::Mock;
+    use serde_json::json;
+
+    #[test]
+    fn date_query_resolves_domain_and_sends_arrays() {
+        let mock = Mock::start(|path| {
+            if path == "/domains" {
+                json!({"data": [{"id": "dom-1", "name": "example.com"}], "links": {"next": null}})
+            } else {
+                json!({"data": {"stats": []}})
+            }
+        });
+
+        let q = build_query(
+            &mock.client,
+            "example.com",
+            100,
+            200,
+            "weeks",
+            &["welcome".to_string()],
+            &["sent".to_string(), "opened".to_string()],
+        )
+        .unwrap();
+        mock.client.get_with("/analytics/date", &q).unwrap();
+
+        let reqs = mock.finish();
+        let r = reqs.last().unwrap();
+        assert_eq!(r.path(), "/analytics/date");
+        assert_eq!(r.query_values("domain_id"), vec!["dom-1"]);
+        assert_eq!(r.query_values("group_by"), vec!["weeks"]);
+        assert_eq!(r.query_values("tags[]"), vec!["welcome"]);
+        assert_eq!(r.query_values("event[]"), vec!["sent", "opened"]);
+    }
+
+    #[test]
+    fn opens_query_has_no_group_by_or_events() {
+        let mock = Mock::fixed(json!({}));
+        let q = build_query(&mock.client, "", 1, 2, "", &[], &[]).unwrap();
+        assert!(
+            mock.finish().is_empty(),
+            "no domain lookup without --domain"
+        );
+        assert_eq!(
+            q,
+            vec![("date_from", "1".to_string()), ("date_to", "2".to_string())]
+        );
+    }
+
+    #[test]
+    fn date_without_events_fails_before_any_request() {
+        let err = date(&crate::testutil::ctx(false), "", "", "", "", &[], &[]).unwrap_err();
+        assert!(err.to_string().contains("--event"), "got {err}");
+    }
 }

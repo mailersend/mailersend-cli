@@ -45,6 +45,9 @@ enum Sub {
         /// custom tracking subdomain
         #[arg(long, default_value = "")]
         custom_tracking_subdomain: String,
+        /// inbound routing subdomain
+        #[arg(long, default_value = "")]
+        inbound_routing_subdomain: String,
     },
     /// Delete a domain
     #[command(arg_required_else_help = true)]
@@ -57,33 +60,8 @@ enum Sub {
     UpdateSettings {
         /// domain ID or name
         domain_id_or_name: String,
-        /// pause sending
-        #[arg(long, num_args = 0..=1, default_missing_value = "true")]
-        send_paused: Option<bool>,
-        /// track clicks
-        #[arg(long, num_args = 0..=1, default_missing_value = "true")]
-        track_clicks: Option<bool>,
-        /// track opens
-        #[arg(long, num_args = 0..=1, default_missing_value = "true")]
-        track_opens: Option<bool>,
-        /// track unsubscribes
-        #[arg(long, num_args = 0..=1, default_missing_value = "true")]
-        track_unsubscribe: Option<bool>,
-        /// track content
-        #[arg(long, num_args = 0..=1, default_missing_value = "true")]
-        track_content: Option<bool>,
-        /// enable custom tracking
-        #[arg(long, num_args = 0..=1, default_missing_value = "true")]
-        custom_tracking_enabled: Option<bool>,
-        /// custom tracking subdomain
-        #[arg(long)]
-        custom_tracking_subdomain: Option<String>,
-        /// set precedence bulk header
-        #[arg(long, num_args = 0..=1, default_missing_value = "true")]
-        precedence_bulk: Option<bool>,
-        /// ignore duplicated recipients
-        #[arg(long, num_args = 0..=1, default_missing_value = "true")]
-        ignore_duplicated_recipients: Option<bool>,
+        #[command(flatten)]
+        settings: Settings,
     },
     /// Show DNS records for a domain
     #[command(arg_required_else_help = true)]
@@ -96,6 +74,15 @@ enum Sub {
     Verify {
         /// domain ID or name
         domain_id_or_name: String,
+    },
+    /// List recipients a domain has sent to
+    #[command(arg_required_else_help = true)]
+    Recipients {
+        /// domain ID or name
+        domain_id_or_name: String,
+        /// maximum number of recipients to return (0 = all)
+        #[arg(long, default_value_t = 0)]
+        limit: u64,
     },
 }
 
@@ -120,41 +107,28 @@ pub fn run(ctx: &Ctx, cmd: Cmd) -> Result<()> {
             name,
             return_path_subdomain,
             custom_tracking_subdomain,
+            inbound_routing_subdomain,
         } => add(
             ctx,
             &client,
             &name,
-            &return_path_subdomain,
-            &custom_tracking_subdomain,
+            &[
+                ("return_path_subdomain", return_path_subdomain),
+                ("custom_tracking_subdomain", custom_tracking_subdomain),
+                ("inbound_routing_subdomain", inbound_routing_subdomain),
+            ],
         ),
         Sub::Delete { domain_id_or_name } => delete(ctx, &client, &domain_id_or_name),
         Sub::UpdateSettings {
             domain_id_or_name,
-            send_paused,
-            track_clicks,
-            track_opens,
-            track_unsubscribe,
-            track_content,
-            custom_tracking_enabled,
-            custom_tracking_subdomain,
-            precedence_bulk,
-            ignore_duplicated_recipients,
-        } => update_settings(
-            ctx,
-            &client,
-            &domain_id_or_name,
-            send_paused,
-            track_clicks,
-            track_opens,
-            track_unsubscribe,
-            track_content,
-            custom_tracking_enabled,
-            custom_tracking_subdomain,
-            precedence_bulk,
-            ignore_duplicated_recipients,
-        ),
+            settings,
+        } => update_settings(ctx, &client, &domain_id_or_name, settings),
         Sub::Dns { domain_id_or_name } => dns(ctx, &client, &domain_id_or_name),
         Sub::Verify { domain_id_or_name } => verify(ctx, &client, &domain_id_or_name),
+        Sub::Recipients {
+            domain_id_or_name,
+            limit,
+        } => recipients(ctx, &client, &domain_id_or_name, limit),
     }
 }
 
@@ -212,21 +186,14 @@ fn get(ctx: &Ctx, client: &Client, id_or_name: &str) -> Result<()> {
     Ok(())
 }
 
-fn add(
-    ctx: &Ctx,
-    client: &Client,
-    name: &str,
-    return_path_subdomain: &str,
-    custom_tracking_subdomain: &str,
-) -> Result<()> {
+fn add(ctx: &Ctx, client: &Client, name: &str, subdomains: &[(&str, String)]) -> Result<()> {
     let name = prompt::require_arg(name, "name", "Domain name")?;
 
     let mut body = json!({ "name": name });
-    if !return_path_subdomain.is_empty() {
-        body["return_path_subdomain"] = json!(return_path_subdomain);
-    }
-    if !custom_tracking_subdomain.is_empty() {
-        body["custom_tracking_subdomain"] = json!(custom_tracking_subdomain);
+    for (key, value) in subdomains {
+        if !value.is_empty() {
+            body[*key] = json!(value);
+        }
     }
 
     let result = client.post("/domains", &body)?;
@@ -251,68 +218,97 @@ fn delete(_ctx: &Ctx, client: &Client, id_or_name: &str) -> Result<()> {
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn update_settings(
-    ctx: &Ctx,
-    client: &Client,
-    id_or_name: &str,
+/// Flags of `domain update-settings`. Each one is sent only when given.
+#[derive(Args, Default)]
+struct Settings {
+    /// pause sending
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
     send_paused: Option<bool>,
+    /// track clicks
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
     track_clicks: Option<bool>,
+    /// track opens
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
     track_opens: Option<bool>,
+    /// track unsubscribes
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
     track_unsubscribe: Option<bool>,
+    /// unsubscribe text for HTML emails, must contain {{unsubscribe}}
+    #[arg(long)]
+    track_unsubscribe_html: Option<String>,
+    /// add the HTML unsubscribe text to emails
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    track_unsubscribe_html_enabled: Option<bool>,
+    /// unsubscribe text for plain text emails, must contain {{unsubscribe}}
+    #[arg(long)]
+    track_unsubscribe_plain: Option<String>,
+    /// add the plain text unsubscribe text to emails
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+    track_unsubscribe_plain_enabled: Option<bool>,
+    /// track content
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
     track_content: Option<bool>,
+    /// enable custom tracking
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
     custom_tracking_enabled: Option<bool>,
+    /// custom tracking subdomain
+    #[arg(long)]
     custom_tracking_subdomain: Option<String>,
+    /// set precedence bulk header
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
     precedence_bulk: Option<bool>,
+    /// ignore duplicated recipients
+    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
     ignore_duplicated_recipients: Option<bool>,
-) -> Result<()> {
-    let domain_id = resolve_domain_id(client, id_or_name)?;
+}
 
-    let mut body = json!({});
-    let mut changed = false;
-
-    if let Some(v) = send_paused {
-        body["send_paused"] = json!(v);
-        changed = true;
-    }
-    if let Some(v) = track_clicks {
-        body["track_clicks"] = json!(v);
-        changed = true;
-    }
-    if let Some(v) = track_opens {
-        body["track_opens"] = json!(v);
-        changed = true;
-    }
-    if let Some(v) = track_unsubscribe {
-        body["track_unsubscribe"] = json!(v);
-        changed = true;
-    }
-    if let Some(v) = track_content {
-        body["track_content"] = json!(v);
-        changed = true;
-    }
-    if let Some(v) = custom_tracking_enabled {
-        body["custom_tracking_enabled"] = json!(v);
-        changed = true;
-    }
-    if let Some(v) = custom_tracking_subdomain {
-        if !v.is_empty() {
-            body["custom_tracking_subdomain"] = json!(v);
+impl Settings {
+    fn body(self) -> Value {
+        let mut body = json!({});
+        for (key, value) in [
+            ("send_paused", self.send_paused),
+            ("track_clicks", self.track_clicks),
+            ("track_opens", self.track_opens),
+            ("track_unsubscribe", self.track_unsubscribe),
+            (
+                "track_unsubscribe_html_enabled",
+                self.track_unsubscribe_html_enabled,
+            ),
+            (
+                "track_unsubscribe_plain_enabled",
+                self.track_unsubscribe_plain_enabled,
+            ),
+            ("track_content", self.track_content),
+            ("custom_tracking_enabled", self.custom_tracking_enabled),
+            ("precedence_bulk", self.precedence_bulk),
+            (
+                "ignore_duplicated_recipients",
+                self.ignore_duplicated_recipients,
+            ),
+        ] {
+            if let Some(v) = value {
+                body[key] = json!(v);
+            }
         }
-        changed = true;
+        for (key, value) in [
+            ("track_unsubscribe_html", self.track_unsubscribe_html),
+            ("track_unsubscribe_plain", self.track_unsubscribe_plain),
+            ("custom_tracking_subdomain", self.custom_tracking_subdomain),
+        ] {
+            if let Some(v) = value.filter(|v| !v.is_empty()) {
+                body[key] = json!(v);
+            }
+        }
+        body
     }
-    if let Some(v) = precedence_bulk {
-        body["precedence_bulk"] = json!(v);
-        changed = true;
-    }
-    if let Some(v) = ignore_duplicated_recipients {
-        body["ignore_duplicated_recipients"] = json!(v);
-        changed = true;
-    }
+}
 
-    if !changed {
+fn update_settings(ctx: &Ctx, client: &Client, id_or_name: &str, settings: Settings) -> Result<()> {
+    let body = settings.body();
+    if body.as_object().is_some_and(|o| o.is_empty()) {
         bail!("no settings flags provided; use --help to see available options");
     }
+    let domain_id = resolve_domain_id(client, id_or_name)?;
 
     let result = client.put(&format!("/domains/{domain_id}/settings"), &body)?;
 
@@ -338,35 +334,42 @@ fn dns(ctx: &Ctx, client: &Client, id_or_name: &str) -> Result<()> {
     }
 
     let d = body.get("data").cloned().unwrap_or(Value::Null);
-    let rows = vec![
-        vec![
-            "SPF".to_string(),
-            jpath(&d, "spf.hostname"),
-            jpath(&d, "spf.type"),
-            jpath(&d, "spf.value"),
-        ],
-        vec![
-            "DKIM".to_string(),
-            jpath(&d, "dkim.hostname"),
-            jpath(&d, "dkim.type"),
-            jpath(&d, "dkim.value"),
-        ],
-        vec![
-            "Return Path".to_string(),
-            jpath(&d, "return_path.hostname"),
-            jpath(&d, "return_path.type"),
-            jpath(&d, "return_path.value"),
-        ],
-        vec![
-            "Custom Tracking".to_string(),
-            jpath(&d, "custom_tracking.hostname"),
-            jpath(&d, "custom_tracking.type"),
-            jpath(&d, "custom_tracking.value"),
-        ],
-    ];
-
-    output::table(&["RECORD", "HOSTNAME", "TYPE", "VALUE"], &rows);
+    output::table(&["RECORD", "HOSTNAME", "TYPE", "VALUE"], &dns_rows(&d));
     Ok(())
+}
+
+// The legacy single `dkim` record comes back with null values; DKIM is the
+// two CNAMEs `dkim_ms1` and `dkim_ms2`. Records without a hostname (custom
+// tracking or inbound routing turned off) are skipped.
+fn dns_rows(d: &Value) -> Vec<Vec<String>> {
+    const RECORDS: [(&str, &str); 6] = [
+        ("SPF", "spf"),
+        ("DKIM 1", "dkim_ms1"),
+        ("DKIM 2", "dkim_ms2"),
+        ("Return Path", "return_path"),
+        ("Custom Tracking", "custom_tracking"),
+        ("Inbound Routing", "inbound_routing"),
+    ];
+    RECORDS
+        .iter()
+        .filter_map(|(label, key)| {
+            let hostname = jpath(d, &format!("{key}.hostname"));
+            if hostname.is_empty() {
+                return None;
+            }
+            let mut value = jpath(d, &format!("{key}.value"));
+            let priority = jpath(d, &format!("{key}.priority"));
+            if !priority.is_empty() {
+                value = format!("{priority} {value}");
+            }
+            Some(vec![
+                label.to_string(),
+                hostname,
+                jpath(d, &format!("{key}.type")),
+                value,
+            ])
+        })
+        .collect()
 }
 
 fn verify(ctx: &Ctx, client: &Client, id_or_name: &str) -> Result<()> {
@@ -391,6 +394,31 @@ fn verify(ctx: &Ctx, client: &Client, id_or_name: &str) -> Result<()> {
     ];
 
     output::table(&["RECORD", "STATUS"], &rows);
+    Ok(())
+}
+
+fn fetch_domain_recipients(client: &Client, id_or_name: &str, limit: u64) -> Result<Vec<Value>> {
+    let domain_id = resolve_domain_id(client, id_or_name)?;
+    api::fetch_all_paged(
+        client,
+        &format!("/domains/{domain_id}/recipients"),
+        &[],
+        limit,
+    )
+}
+
+fn recipients(ctx: &Ctx, client: &Client, id_or_name: &str, limit: u64) -> Result<()> {
+    let items = fetch_domain_recipients(client, id_or_name, limit)?;
+
+    if ctx.json {
+        return output::json(&items);
+    }
+
+    let rows: Vec<Vec<String>> = items
+        .iter()
+        .map(|r| vec![jstr(r, "id"), jstr(r, "email"), jstr(r, "created_at")])
+        .collect();
+    output::table(&["ID", "EMAIL", "CREATED AT"], &rows);
     Ok(())
 }
 
@@ -519,7 +547,17 @@ mod tests {
             "data": {"id": "new-domain-id", "name": "newdomain.com"}
         }));
 
-        add(&test_ctx(false), &client, "newdomain.com", "rp", "track").expect("add");
+        add(
+            &test_ctx(false),
+            &client,
+            "newdomain.com",
+            &[
+                ("return_path_subdomain", "rp".to_string()),
+                ("custom_tracking_subdomain", String::new()),
+                ("inbound_routing_subdomain", "in".to_string()),
+            ],
+        )
+        .expect("add");
 
         let cap = server.join().expect("server thread");
         assert_eq!(cap.method, "POST");
@@ -527,7 +565,11 @@ mod tests {
         let body: Value = serde_json::from_str(&cap.body).expect("json body");
         assert_eq!(body["name"], "newdomain.com");
         assert_eq!(body["return_path_subdomain"], "rp");
-        assert_eq!(body["custom_tracking_subdomain"], "track");
+        assert_eq!(body["inbound_routing_subdomain"], "in");
+        assert!(
+            body.get("custom_tracking_subdomain").is_none(),
+            "an empty subdomain is left out: {body}"
+        );
     }
 
     #[test]
@@ -540,5 +582,67 @@ mod tests {
 
         list(&test_ctx(true), &client, 0, None).expect("list --json");
         server.join().expect("server thread");
+    }
+
+    #[test]
+    fn dns_rows_show_both_dkim_cnames_and_skip_legacy_and_empty() {
+        let d = json!({
+            "spf": {"hostname": "ex.com", "type": "TXT", "value": "v=spf1 include:_spf.mailersend.net -all"},
+            "dkim_ms1": {"hostname": "ms1._domainkey.ex.com", "type": "CNAME", "value": "ms1._domainkey.mailersend.net"},
+            "dkim_ms2": {"hostname": "ms2._domainkey.ex.com", "type": "CNAME", "value": "ms2._domainkey.mailersend.net"},
+            "dkim": {"hostname": null, "type": null, "value": null},
+            "return_path": {"hostname": "mta.ex.com", "type": "CNAME", "value": "mailersend.net"},
+            "custom_tracking": {"hostname": null, "type": null, "value": null},
+            "inbound_routing": {"hostname": "inbound.ex.com", "type": "MX", "value": "inbound.mailersend.net", "priority": "10"}
+        });
+
+        let rows = dns_rows(&d);
+        let labels: Vec<&str> = rows.iter().map(|r| r[0].as_str()).collect();
+        assert_eq!(
+            labels,
+            vec!["SPF", "DKIM 1", "DKIM 2", "Return Path", "Inbound Routing"]
+        );
+        assert_eq!(rows[1][1], "ms1._domainkey.ex.com");
+        assert_eq!(rows[2][3], "ms2._domainkey.mailersend.net");
+        assert_eq!(rows[4][3], "10 inbound.mailersend.net");
+    }
+
+    #[test]
+    fn recipients_resolves_name_and_lists_domain_recipients() {
+        let mock = crate::testutil::Mock::start(|path| {
+            if path == "/domains" {
+                json!({"data": [{"id": "dom-1", "name": "example.com"}], "links": {"next": null}})
+            } else {
+                json!({"data": [{"id": "r1", "email": "a@x.com"}], "links": {"next": null}})
+            }
+        });
+
+        let items = fetch_domain_recipients(&mock.client, "example.com", 0).unwrap();
+
+        let reqs = mock.finish();
+        assert_eq!(items.len(), 1);
+        assert_eq!(reqs.last().unwrap().path(), "/domains/dom-1/recipients");
+    }
+
+    #[test]
+    fn settings_body_has_unsubscribe_texts_and_only_given_flags() {
+        let body = Settings {
+            track_unsubscribe_html: Some("<p><a href=\"{{unsubscribe}}\">Leave</a></p>".into()),
+            track_unsubscribe_html_enabled: Some(true),
+            track_unsubscribe_plain_enabled: Some(false),
+            track_opens: Some(false),
+            ..Settings::default()
+        }
+        .body();
+        assert_eq!(
+            body,
+            json!({
+                "track_opens": false,
+                "track_unsubscribe_html_enabled": true,
+                "track_unsubscribe_plain_enabled": false,
+                "track_unsubscribe_html": "<p><a href=\"{{unsubscribe}}\">Leave</a></p>"
+            })
+        );
+        assert_eq!(Settings::default().body(), json!({}));
     }
 }

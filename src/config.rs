@@ -8,11 +8,12 @@ use serde::{Deserialize, Serialize};
 pub const OAUTH_CLIENT_ID: &str = "1007";
 pub const OAUTH_AUTHORIZE_URL: &str = "https://app.mailersend.com/oauth/authorize";
 pub const OAUTH_TOKEN_URL: &str = "https://app.mailersend.com/oauth/token";
-// All "full" scopes matching the Go CLI's ParseScopesFromMatrix(false, []).
+// Every "full" scope from the API token docs, so OAuth logins can use every command.
 pub const OAUTH_SCOPES: &str = "email_full tokens_full webhooks_full templates_full inbounds_full \
      domains_full activity_full analytics_full suppressions_full sms_full \
      email_verification_full recipients_full sender_identity_full \
-     smtp_users_full users_full dmarc_monitoring_full";
+     smtp_users_full users_full dmarc_monitoring_full blocklist_monitoring_full \
+     whatsapp_full";
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Profile {
@@ -202,4 +203,23 @@ pub fn refresh_oauth_token(refresh_token: &str) -> Result<Profile> {
         oauth_expires_at: Some(expires_at),
         ..Profile::default()
     })
+}
+
+#[cfg(test)]
+mod scope_tests {
+    use super::OAUTH_SCOPES;
+
+    #[test]
+    fn oauth_scopes_cover_monitoring_and_whatsapp() {
+        let scopes: Vec<&str> = OAUTH_SCOPES.split_whitespace().collect();
+        for s in [
+            "dmarc_monitoring_full",
+            "blocklist_monitoring_full",
+            "whatsapp_full",
+        ] {
+            assert!(scopes.contains(&s), "missing {s}");
+        }
+        let unique: std::collections::BTreeSet<&str> = scopes.iter().copied().collect();
+        assert_eq!(unique.len(), scopes.len(), "a scope is listed twice");
+    }
 }

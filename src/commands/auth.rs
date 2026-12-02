@@ -199,15 +199,7 @@ fn oauth_browser_flow() -> Result<config::Profile> {
     let server = tiny_http::Server::http(format!("127.0.0.1:{CALLBACK_PORT}"))
         .map_err(|e| anyhow!("failed to start local server on port {CALLBACK_PORT}: {e}"))?;
 
-    let auth_url = format!(
-        "{}?client_id={}&redirect_uri={}&response_type=code&scope={}&state={}&code_challenge={}&code_challenge_method=S256",
-        config::OAUTH_AUTHORIZE_URL,
-        config::OAUTH_CLIENT_ID,
-        query_escape(&callback_url),
-        query_escape(config::OAUTH_SCOPES),
-        state,
-        challenge,
-    );
+    let auth_url = authorize_url(&callback_url, &state, &challenge);
 
     println!("Opening browser for authentication...");
     println!("If the browser doesn't open, visit:\n{auth_url}\n");
@@ -272,6 +264,18 @@ fn oauth_browser_flow() -> Result<config::Profile> {
     };
 
     exchange_code_for_tokens(&code, &callback_url, &verifier)
+}
+
+fn authorize_url(callback_url: &str, state: &str, challenge: &str) -> String {
+    format!(
+        "{}?client_id={}&redirect_uri={}&response_type=code&scope={}&state={}&code_challenge={}&code_challenge_method=S256",
+        config::OAUTH_AUTHORIZE_URL,
+        config::OAUTH_CLIENT_ID,
+        query_escape(callback_url),
+        query_escape(config::OAUTH_SCOPES),
+        state,
+        challenge,
+    )
 }
 
 /// POSTs to the Passport token endpoint with the authorization code and PKCE
@@ -388,4 +392,78 @@ fn parse_query(query: &str) -> HashMap<String, String> {
             (query_unescape(k), query_unescape(v))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil::{ctx, with_config_dir};
+
+    #[test]
+    fn authorize_url_asks_for_every_scope_with_pkce() {
+        let url = authorize_url("http://127.0.0.1:19821/callback", "st4te", "ch4llenge");
+        let (base, query) = url.split_once('?').unwrap();
+        assert_eq!(base, config::OAUTH_AUTHORIZE_URL);
+
+        let q = parse_query(query);
+        assert_eq!(q["client_id"], config::OAUTH_CLIENT_ID);
+        assert_eq!(q["redirect_uri"], "http://127.0.0.1:19821/callback");
+        assert_eq!(q["response_type"], "code");
+        assert_eq!(q["state"], "st4te");
+        assert_eq!(q["code_challenge"], "ch4llenge");
+        assert_eq!(q["code_challenge_method"], "S256");
+        assert_eq!(
+            q["scope"],
+            config::OAUTH_SCOPES
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+    }
+
+    #[test]
+    fn pkce_challenge_is_sha256_of_verifier() {
+        let (verifier, challenge) = generate_pkce();
+        assert_eq!(verifier.len(), 43);
+        assert_eq!(
+            challenge,
+            URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()))
+        );
+    }
+
+    #[test]
+    fn query_escape_round_trips() {
+        let raw = "a b&c=d/é";
+        assert_eq!(query_unescape(&query_escape(raw)), raw);
+        assert_eq!(query_escape("a b"), "a+b");
+    }
+
+    #[test]
+    fn token_login_and_logout_write_the_profile() {
+        with_config_dir(|| {
+            let c = crate::cli::Ctx {
+                profile: Some("qa".into()),
+                ..ctx(false)
+            };
+            login(&c, "token".into(), "mlsn_qa_token".into()).unwrap();
+            let cfg = config::load().unwrap();
+            assert_eq!(cfg.active_profile, "qa");
+            assert_eq!(
+                cfg.profiles["qa"].api_token.as_deref(),
+                Some("mlsn_qa_token")
+            );
+
+            logout(&c).unwrap();
+            assert!(config::load().unwrap().profiles.is_empty());
+            assert!(logout(&c).is_err(), "already logged out");
+        });
+    }
+
+    #[test]
+    fn token_login_needs_a_token_when_not_interactive() {
+        with_config_dir(|| {
+            let err = login(&ctx(false), "token".into(), String::new()).unwrap_err();
+            assert!(err.to_string().contains("--token"));
+        });
+    }
 }
