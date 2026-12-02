@@ -129,14 +129,7 @@ impl Mock {
                 let _ = req.respond(resp);
             }
         });
-        let client = {
-            let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            std::env::set_var("MAILERSEND_API_BASE_URL", &base);
-            let client = Client::new("test-token".into(), false)
-                .with_backoff_unit(std::time::Duration::from_millis(1));
-            std::env::remove_var("MAILERSEND_API_BASE_URL");
-            client
-        };
+        let client = local_client(&base).with_backoff_unit(std::time::Duration::from_millis(1));
         Mock {
             server,
             rx,
@@ -201,6 +194,61 @@ pub fn ctx(json: bool) -> crate::cli::Ctx {
     }
 }
 
+/// Proxy variables `http::agent` reads.
+const PROXY_VARS: [&str; 6] = [
+    "http_proxy",
+    "HTTP_PROXY",
+    "https_proxy",
+    "HTTPS_PROXY",
+    "all_proxy",
+    "ALL_PROXY",
+];
+
+/// Unsets the proxy variables until dropped, so requests to a local mock
+/// never go to a proxy from the developer's or the CI's environment. Hold
+/// `ENV_LOCK` while it lives.
+pub struct NoProxyEnv(Vec<(&'static str, Option<std::ffi::OsString>)>);
+
+impl NoProxyEnv {
+    pub fn new() -> Self {
+        NoProxyEnv(
+            PROXY_VARS
+                .into_iter()
+                .map(|k| {
+                    let old = std::env::var_os(k);
+                    std::env::remove_var(k);
+                    (k, old)
+                })
+                .collect(),
+        )
+    }
+}
+
+impl Drop for NoProxyEnv {
+    fn drop(&mut self) {
+        for (k, v) in self.0.drain(..) {
+            if let Some(v) = v {
+                std::env::set_var(k, v);
+            }
+        }
+    }
+}
+
+/// A client for a local mock at `base`. Call it while holding `ENV_LOCK`.
+fn local_client_locked(base: &str) -> Client {
+    let _no_proxy = NoProxyEnv::new();
+    std::env::set_var("MAILERSEND_API_BASE_URL", base);
+    let client = Client::new("test-token".into(), false);
+    std::env::remove_var("MAILERSEND_API_BASE_URL");
+    client
+}
+
+/// A client for a local mock at `base`, whatever proxy the environment sets.
+pub fn local_client(base: &str) -> Client {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    local_client_locked(base)
+}
+
 /// Runs `f` with the config stored in a fresh temporary directory.
 pub fn with_config_dir<T>(f: impl FnOnce() -> T) -> T {
     let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -213,11 +261,72 @@ pub fn with_config_dir<T>(f: impl FnOnce() -> T) -> T {
     std::fs::create_dir_all(&dir).expect("temp config dir");
     let old = std::env::var_os("XDG_CONFIG_HOME");
     std::env::set_var("XDG_CONFIG_HOME", &dir);
-    let out = f();
+    let out = {
+        // Commands run here build their own agents for the local mock.
+        let _no_proxy = NoProxyEnv::new();
+        f()
+    };
     match old {
         Some(v) => std::env::set_var("XDG_CONFIG_HOME", v),
         None => std::env::remove_var("XDG_CONFIG_HOME"),
     }
     let _ = std::fs::remove_dir_all(&dir);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn no_proxy_env_unsets_the_proxy_variables_and_puts_them_back() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let saved: Vec<_> = PROXY_VARS
+            .iter()
+            .map(|k| (*k, std::env::var_os(k)))
+            .collect();
+        for k in PROXY_VARS {
+            std::env::remove_var(k);
+        }
+        std::env::set_var("https_proxy", "http://127.0.0.1:9");
+
+        let inside = {
+            let _np = NoProxyEnv::new();
+            PROXY_VARS.map(std::env::var_os)
+        };
+        let after = (std::env::var("https_proxy"), std::env::var_os("ALL_PROXY"));
+
+        for (k, v) in saved {
+            match v {
+                Some(v) => std::env::set_var(k, v),
+                None => std::env::remove_var(k),
+            }
+        }
+        assert!(inside.iter().all(Option::is_none), "{inside:?}");
+        assert_eq!(after.0.as_deref(), Ok("http://127.0.0.1:9"));
+        assert_eq!(after.1, None);
+    }
+
+    #[test]
+    fn local_clients_ignore_a_proxy_in_the_environment() {
+        let mock = Mock::fixed(json!({"data": []}));
+        let client = {
+            let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let old = std::env::var_os("http_proxy");
+            // Nothing listens on port 9.
+            std::env::set_var("http_proxy", "http://127.0.0.1:9");
+            let client = local_client_locked(&mock.base);
+            match old {
+                Some(v) => std::env::set_var("http_proxy", v),
+                None => std::env::remove_var("http_proxy"),
+            }
+            client
+        };
+
+        let res = client.get("/domains");
+
+        assert!(res.is_ok(), "{res:?}");
+        assert_eq!(mock.finish().len(), 1);
+    }
 }

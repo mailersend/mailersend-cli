@@ -81,7 +81,7 @@ enum Sub {
         #[arg(long, default_value = "5m", value_parser = parse_duration)]
         timeout: std::time::Duration,
         /// time between two checks with --wait
-        #[arg(long, default_value = "30s", value_parser = parse_duration)]
+        #[arg(long, default_value = "30s", value_parser = parse_interval)]
         interval: std::time::Duration,
     },
     /// List recipients a domain has sent to
@@ -424,6 +424,16 @@ fn verify(
     Ok(())
 }
 
+/// A wait between two checks: a duration of at least one second.
+fn parse_interval(value: &str) -> Result<std::time::Duration, String> {
+    match parse_duration(value)? {
+        d if d < std::time::Duration::from_secs(1) => {
+            Err("the interval must be at least 1s".to_string())
+        }
+        d => Ok(d),
+    }
+}
+
 /// Runs the DNS check until the domain is verified, for at most `limit`.
 /// Returns the last check. Progress goes to stderr so `--json` stays clean.
 fn wait_verified(
@@ -507,7 +517,6 @@ fn recipients(ctx: &Ctx, client: &Client, id_or_name: &str, limit: u64) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::ENV_LOCK;
     use std::thread::JoinHandle;
 
     struct Captured {
@@ -544,13 +553,7 @@ mod tests {
             req.respond(resp).expect("respond");
             cap
         });
-        let client = {
-            let _guard = ENV_LOCK.lock().unwrap();
-            std::env::set_var("MAILERSEND_API_BASE_URL", &addr);
-            let client = Client::new("test-token".into(), false);
-            std::env::remove_var("MAILERSEND_API_BASE_URL");
-            client
-        };
+        let client = crate::testutil::local_client(&addr);
         (client, handle)
     }
 
@@ -825,5 +828,35 @@ mod tests {
             _ => panic!("not verify"),
         }
         assert!(Wrap::try_parse_from(["x", "verify", "example.com", "--timeout", "soon"]).is_err());
+    }
+
+    // Two requests per round with no pause would run into the rate limit.
+    #[test]
+    fn verify_refuses_an_interval_of_zero() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Wrap {
+            #[command(flatten)]
+            cmd: Cmd,
+        }
+        let args = |interval: &'static str| {
+            [
+                "x",
+                "verify",
+                "example.com",
+                "--wait",
+                "--interval",
+                interval,
+            ]
+        };
+
+        for zero in ["0", "0s", "0m"] {
+            let err = Wrap::try_parse_from(args(zero))
+                .err()
+                .expect(zero)
+                .to_string();
+            assert!(err.contains("at least 1s"), "{zero}: {err}");
+        }
+        assert!(Wrap::try_parse_from(args("1s")).is_ok());
     }
 }
