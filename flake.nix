@@ -4,9 +4,12 @@
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
     flake-utils.url = "github:numtide/flake-utils";
+    # Release notes and versions for `just release`. It keeps its own nixpkgs:
+    # v0.4.1 needs Go 1.26, newer than the Go in this flake's nixpkgs.
+    vesnik.url = "github:nklmilojevic/vesnik/v0.4.1";
   };
 
-  outputs = { self, nixpkgs, flake-utils }:
+  outputs = { self, nixpkgs, flake-utils, vesnik }:
     let
       version = "2.0.0";
 
@@ -83,7 +86,8 @@
             clippy
             lefthook
             gitleaks
-          ];
+            just
+          ] ++ [ vesnik.packages.${system}.default ];
         };
       }
     );

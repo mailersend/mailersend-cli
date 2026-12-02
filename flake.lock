@@ -34,10 +34,27 @@
         "type": "github"
       }
     },
+    "nixpkgs_2": {
+      "locked": {
+        "lastModified": 1796098639,
+        "narHash": "sha256-1y2szwdr6vwZPJjJIPUh8pK+OFvCTaKpjpRpqIEb+dA=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "8c5f4a7eea85fbc561588082cbc4da65305f3cda",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "ref": "nixos-26.05",
+        "repo": "nixpkgs",
+        "type": "github"
+      }
+    },
     "root": {
       "inputs": {
         "flake-utils": "flake-utils",
-        "nixpkgs": "nixpkgs"
+        "nixpkgs": "nixpkgs",
+        "vesnik": "vesnik"
       }
     },
     "systems": {
@@ -52,6 +69,25 @@
       "original": {
         "owner": "nix-systems",
         "repo": "default",
+        "type": "github"
+      }
+    },
+    "vesnik": {
+      "inputs": {
+        "nixpkgs": "nixpkgs_2"
+      },
+      "locked": {
+        "lastModified": 1794759744,
+        "narHash": "sha256-DGp9/ankQp7157pbwsEQ5FEyaCen5760J2MDvUsFpTM=",
+        "owner": "nklmilojevic",
+        "repo": "vesnik",
+        "rev": "64e3cac3695b53302111a9310fa7a56fded6dd1c",
+        "type": "github"
+      },
+      "original": {
+        "owner": "nklmilojevic",
+        "ref": "v0.4.1",
+        "repo": "vesnik",
         "type": "github"
       }
     }

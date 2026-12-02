@@ -25,3 +25,5 @@ post-announce-jobs = ["./update-flake"]
 install-updater = false
 # Path that installers should place binaries in
 install-path = "CARGO_HOME"
+# `just release` (vesnik) publishes the GitHub Release with the notes; dist uploads to it
+create-release = false
