@@ -1,0 +1,40 @@
+# vesnik cuts releases for `just release` and `just hotfix-release`:
+# https://github.com/nklmilojevic/vesnik
+#
+# vesnik writes the new version into Cargo.toml and Cargo.lock, commits
+# "chore(release): ..." on main, tags it v{version}, pushes both, and publishes
+# the GitHub Release with the notes. The tag push starts release.yml, where
+# cargo-dist builds the binaries and uploads them to that release
+# (create-release = false in dist-workspace.toml). cargo-dist refuses a tag that
+# doesn't match Cargo.toml, so the version must not be tagged by hand.
+
+provider: claude
+model: claude-haiku-5-5
+
+# The CLI is public. GitHub's generated notes copy PR titles, which carry
+# internal ticket keys, so a release without the model stops instead of using them.
+ai:
+  on_error: fail
+
+style:
+  preset: ste100
+  product: "MailerSend CLI, a Rust command-line tool and terminal dashboard for the MailerSend API; release notes are read by developers and operators who run the CLI."
+  rules:
+    - "Never write ticket keys such as MSD-15283 or SRE-76231, branch names, or names of internal tools and processes."
+    - "Describe each change by the command, subcommand or flag it adds, changes or fixes, written as the user types it, such as `mailersend email send --attach`."
+    - "Put removed or renamed flags, changed exit codes and other changes that can break scripts first, under a Breaking changes heading."
+    - "Leave out merge commits, Renovate dependency updates (\"chore(deps): ...\"), \"chore(release)\" commits, flake.nix hash updates and CI changes unless they change behavior."
+    - "Leave out reverted changes, tests, and \"Fix\", \"Nits\" or \"update docs\" commits unless they change behavior."
+
+github:
+  append_generated_notes: false
+
+# The version bump is the only commit a release makes.
+changelog:
+  enabled: false
+
+branch: main
+
+packages:
+  - path: .
+    ecosystem: cargo
