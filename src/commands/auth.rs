@@ -695,9 +695,15 @@ mod tests {
 
     #[test]
     fn authorize_url_asks_for_every_scope_with_pkce() {
-        let url = authorize_url("http://127.0.0.1:19821/callback", "st4te", "ch4llenge");
+        // Under the env lock: other tests point MAILERSEND_APP_BASE_URL at their mocks.
+        let (url, want_base) = with_config_dir(|| {
+            (
+                authorize_url("http://127.0.0.1:19821/callback", "st4te", "ch4llenge"),
+                config::oauth_authorize_url(),
+            )
+        });
         let (base, query) = url.split_once('?').unwrap();
-        assert_eq!(base, config::oauth_authorize_url());
+        assert_eq!(base, want_base);
 
         let q = parse_query(query);
         assert_eq!(q["client_id"], config::OAUTH_CLIENT_ID);
