@@ -51,6 +51,10 @@ pub fn setup_claim_url() -> String {
     format!("{}/agent-setup/claim", app_base_url())
 }
 
+pub fn device_code_url() -> String {
+    format!("{}/oauth/device/code", app_base_url())
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Config {
     #[serde(default)]
@@ -325,12 +329,18 @@ mod tests {
             assert_eq!(oauth_token_url(), "https://app.mailersend.com/oauth/token");
 
             std::env::set_var("MAILERSEND_APP_BASE_URL", "https://branch.example.test/");
-            let urls = (oauth_authorize_url(), oauth_token_url(), setup_claim_url());
+            let urls = (
+                oauth_authorize_url(),
+                oauth_token_url(),
+                setup_claim_url(),
+                device_code_url(),
+            );
             std::env::remove_var("MAILERSEND_APP_BASE_URL");
 
             assert_eq!(urls.0, "https://branch.example.test/oauth/authorize");
             assert_eq!(urls.1, "https://branch.example.test/oauth/token");
             assert_eq!(urls.2, "https://branch.example.test/agent-setup/claim");
+            assert_eq!(urls.3, "https://branch.example.test/oauth/device/code");
         });
     }
 

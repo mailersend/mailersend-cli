@@ -17,6 +17,7 @@ use crate::prompt;
 use crate::util::{jint, jpath, jstr};
 
 const SIGN_IN_CODE_GRANT: &str = "urn:mailersend:params:oauth:grant-type:sign_in_code";
+const DEVICE_CODE_GRANT: &str = "urn:ietf:params:oauth:grant-type:device_code";
 
 #[derive(Args)]
 pub struct Cmd {
@@ -28,10 +29,14 @@ pub struct Cmd {
 enum Sub {
     /// Log in to MailerSend
     #[command(long_about = "Authenticate via API token or OAuth browser flow.\n\n\
+With --method device, sign in on a machine without a browser: the CLI prints a link and a \
+code, and waits until someone approves the sign in in a browser anywhere.\n\n\
 With --setup-code, sign in with the one-time code from the \"Copy prompt\" card in the \
-dashboard and print the next setup steps. The code works once and expires in 10 minutes.")]
+dashboard and print the next setup steps. The code works once and expires in 10 minutes. \
+When this machine can't be matched with the browser that copied the prompt, the sign in \
+needs the same browser approval as --method device, and the command waits for it.")]
     Login {
-        /// auth method: token or oauth
+        /// auth method: oauth, device or token
         #[arg(long, default_value = "")]
         method: String,
         /// API token (for token method)
@@ -57,7 +62,9 @@ pub fn run(ctx: &Ctx, cmd: Cmd) -> Result<()> {
             if setup_code.is_empty() {
                 login(ctx, method, token)
             } else {
-                setup_login_with(ctx, &setup_code, oauth_browser_flow)
+                setup_login_with(ctx, &setup_code, |run_code| {
+                    device_login(run_code, Duration::from_secs(1))
+                })
             }
         }
         Sub::Logout => logout(ctx),
@@ -71,9 +78,14 @@ fn login(ctx: &Ctx, mut method: String, mut token: String) -> Result<()> {
             "Authentication method",
             vec![
                 "OAuth (Recommended)".to_string(),
+                "OAuth with a code, for a machine without a browser".to_string(),
                 "API Token (less secure)".to_string(),
             ],
-            vec!["oauth".to_string(), "token".to_string()],
+            vec![
+                "oauth".to_string(),
+                "device".to_string(),
+                "token".to_string(),
+            ],
         )?;
     }
     if method.is_empty() {
@@ -107,7 +119,12 @@ fn login(ctx: &Ctx, mut method: String, mut token: String) -> Result<()> {
             let prof = oauth_browser_flow().map_err(|e| anyhow!("OAuth login failed: {e:#}"))?;
             cfg.profiles.insert(prof_name.clone(), prof);
         }
-        other => bail!("unknown auth method: {other} (use 'token' or 'oauth')"),
+        "device" => {
+            let prof = device_login(None, Duration::from_secs(1))
+                .map_err(|e| anyhow!("sign in failed: {e:#}"))?;
+            cfg.profiles.insert(prof_name.clone(), prof);
+        }
+        other => bail!("unknown auth method: {other} (use 'oauth', 'device' or 'token')"),
     }
 
     cfg.active_profile = prof_name.clone();
@@ -200,20 +217,136 @@ fn status(ctx: &Ctx) -> Result<()> {
     Ok(())
 }
 
+/// Device authorization (RFC 8628): prints a link and a code for the
+/// customer, then waits until they approve or deny the sign in in the
+/// browser, or the code expires. `unit` is one second of waiting.
+fn device_login(run_code: Option<&str>, unit: Duration) -> Result<config::Profile> {
+    let url = config::device_code_url();
+    let mut form = vec![
+        ("client_id", config::OAUTH_CLIENT_ID),
+        ("scope", config::OAUTH_SCOPES),
+    ];
+    if let Some(run_code) = run_code.filter(|c| !c.is_empty()) {
+        form.push(("run_code", run_code));
+    }
+    let start: Value = match crate::http::agent(&url)
+        .post(&url)
+        .set("Accept", "application/json")
+        .send_form(&form)
+    {
+        Ok(r) => r
+            .into_json()
+            .context("failed to parse the device code response")?,
+        Err(ureq::Error::Status(status, r)) => {
+            let body: Value = r.into_json().unwrap_or(Value::Null);
+            bail!(
+                "could not start the sign in (HTTP {status}): {}",
+                oauth_error(&body)
+            );
+        }
+        Err(e) => bail!("could not reach MailerSend to start the sign in: {e}"),
+    };
+
+    let device_code = jstr(&start, "device_code");
+    if device_code.is_empty() {
+        bail!("the server returned no device code");
+    }
+    let link = Some(jstr(&start, "verification_uri_complete"))
+        .filter(|l| !l.is_empty())
+        .unwrap_or_else(|| jstr(&start, "verification_uri"));
+    // On stdout: an agent shows the link and the code to the customer.
+    println!(
+        "To approve the sign in, open this link and check that the code matches:\n\n  {link}\n\n  Code: {}\n",
+        jstr(&start, "user_code")
+    );
+    use std::io::Write as _;
+    let _ = std::io::stdout().flush();
+    eprintln!("Waiting for the approval...");
+
+    let mut interval = match jint(&start, "interval") {
+        n if n > 0 => n as u32,
+        _ => 5,
+    };
+    let lifetime = match jint(&start, "expires_in") {
+        n if n >= 0 => n as u32,
+        _ => 600,
+    };
+    let deadline = Instant::now() + unit * lifetime;
+    loop {
+        std::thread::sleep(unit * interval);
+        match poll_device_token(&device_code)? {
+            DevicePoll::Approved(prof) => return Ok(prof),
+            DevicePoll::Pending => {}
+            DevicePoll::SlowDown => interval += 5,
+        }
+        if Instant::now() >= deadline {
+            bail!("the approval link expired before anyone approved it. Start the sign in again.");
+        }
+    }
+}
+
+enum DevicePoll {
+    Approved(config::Profile),
+    Pending,
+    SlowDown,
+}
+
+/// One poll of the token endpoint for a device code.
+fn poll_device_token(device_code: &str) -> Result<DevicePoll> {
+    let url = config::oauth_token_url();
+    let resp = crate::http::agent(&url).post(&url).send_form(&[
+        ("grant_type", DEVICE_CODE_GRANT),
+        ("client_id", config::OAUTH_CLIENT_ID),
+        ("device_code", device_code),
+    ]);
+    match resp {
+        Ok(r) => {
+            let tok: Value = r.into_json().context("failed to parse token response")?;
+            Ok(DevicePoll::Approved(profile_from_tokens(&tok)?))
+        }
+        Err(ureq::Error::Status(status, r)) => {
+            let body: Value = r.into_json().unwrap_or(Value::Null);
+            match jstr(&body, "error").as_str() {
+                "authorization_pending" => Ok(DevicePoll::Pending),
+                "slow_down" => Ok(DevicePoll::SlowDown),
+                "access_denied" => bail!("the customer did not approve the sign in."),
+                "expired_token" => bail!(
+                    "the approval link expired before anyone approved it. Start the sign in again."
+                ),
+                _ => bail!("sign in failed (HTTP {status}): {}", oauth_error(&body)),
+            }
+        }
+        Err(e) => bail!("could not reach MailerSend while waiting for the approval: {e}"),
+    }
+}
+
+/// The readable part of an OAuth error body.
+fn oauth_error(body: &Value) -> String {
+    ["error_description", "message", "error"]
+        .iter()
+        .map(|k| jstr(body, k))
+        .find(|v| !v.is_empty())
+        .unwrap_or_else(|| body.to_string())
+}
+
 /// Signs in with the one-time setup code from the dashboard prompt. `approve`
-/// signs in through the browser when the claim brings no sign-in code.
+/// signs in with an approval in the browser, given the run code, when the
+/// claim brings no sign-in code.
 fn setup_login_with(
     ctx: &Ctx,
     code: &str,
-    approve: impl FnOnce() -> Result<config::Profile>,
+    approve: impl FnOnce(Option<&str>) -> Result<config::Profile>,
 ) -> Result<()> {
     let claim = claim_setup_code(code)?;
     let sign_in_code = jstr(&claim, "sign_in_code");
 
-    // The sign-in code is minted for the user and account of the setup code. A
-    // browser sign in can end up as anyone, in any of their accounts.
-    let trusted = !sign_in_code.is_empty();
-    let mut prof = if trusted {
+    let run_code = Some(jstr(&claim, "run_code")).filter(|s| !s.is_empty());
+
+    // The sign-in code is minted for the user and account of the setup code,
+    // and with the run code the approval page offers only that account. Without
+    // either, the sign in can end up in any account of the user.
+    let trusted = !sign_in_code.is_empty() || run_code.is_some();
+    let mut prof = if !sign_in_code.is_empty() {
         request_tokens(&[
             ("grant_type", SIGN_IN_CODE_GRANT),
             ("client_id", config::OAUTH_CLIENT_ID),
@@ -225,11 +358,13 @@ fn setup_login_with(
             "This machine could not be matched with the browser that copied the prompt, \
 so the sign in needs an approval in the browser."
         );
-        approve().map_err(|e| anyhow!("browser sign in failed: {e:#}"))?
+        approve(run_code.as_deref()).map_err(|e| {
+            anyhow!("{e:#} The setup code is used now, so ask the customer to copy a new prompt from the dashboard.")
+        })?
     };
 
     confirm_identity(&prof, &claim, ctx.verbose, trusted)?;
-    prof.setup_run_code = Some(jstr(&claim, "run_code")).filter(|s| !s.is_empty());
+    prof.setup_run_code = run_code;
 
     let prof_name = profile_name(ctx);
     let mut cfg = config::load()?;
@@ -458,18 +593,21 @@ fn request_tokens(form: &[(&str, &str)]) -> Result<config::Profile> {
     };
 
     let tok: Value = resp.into_json().context("failed to parse token response")?;
+    profile_from_tokens(&tok)
+}
 
-    let access_token = jstr(&tok, "access_token");
+fn profile_from_tokens(tok: &Value) -> Result<config::Profile> {
+    let access_token = jstr(tok, "access_token");
     if access_token.is_empty() {
         bail!("server returned empty access token");
     }
 
-    let expires_at = (chrono::Utc::now() + chrono::Duration::seconds(jint(&tok, "expires_in")))
+    let expires_at = (chrono::Utc::now() + chrono::Duration::seconds(jint(tok, "expires_in")))
         .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
 
     Ok(config::Profile {
         oauth_token: Some(access_token),
-        oauth_refresh_token: Some(jstr(&tok, "refresh_token")).filter(|s| !s.is_empty()),
+        oauth_refresh_token: Some(jstr(tok, "refresh_token")).filter(|s| !s.is_empty()),
         oauth_expires_at: Some(expires_at),
         ..Default::default()
     })
@@ -633,6 +771,15 @@ Ask the customer to copy a new prompt from the MailerSend dashboard.";
         email: &'static str,
         account_id: Option<&'static str>,
     ) -> Mock {
+        setup_mock_with(sign_in_code, true, email, account_id)
+    }
+
+    fn setup_mock_with(
+        sign_in_code: bool,
+        run_code: bool,
+        email: &'static str,
+        account_id: Option<&'static str>,
+    ) -> Mock {
         Mock::scripted(move |cap| match cap.path() {
             "/agent-setup/claim" if cap.body.contains("mss_spent") => Reply::status(
                 410,
@@ -649,6 +796,9 @@ Ask the customer to copy a new prompt from the MailerSend dashboard.";
                 });
                 if sign_in_code {
                     claim["sign_in_code"] = json!("mssi_once");
+                }
+                if !run_code {
+                    claim.as_object_mut().unwrap().remove("run_code");
                 }
                 Reply::json(claim)
             }
@@ -672,7 +822,7 @@ Ask the customer to copy a new prompt from the MailerSend dashboard.";
     fn run_setup_login(
         mock: Mock,
         code: &str,
-        approve: impl FnOnce() -> Result<config::Profile>,
+        approve: impl FnOnce(Option<&str>) -> Result<config::Profile>,
     ) -> (Result<()>, config::Config, Vec<Captured>) {
         let base = mock.base.clone();
         let (res, cfg) = with_config_dir(|| {
@@ -686,7 +836,7 @@ Ask the customer to copy a new prompt from the MailerSend dashboard.";
         (res, cfg, mock.finish())
     }
 
-    fn browser_profile() -> Result<config::Profile> {
+    fn browser_profile(_run_code: Option<&str>) -> Result<config::Profile> {
         Ok(config::Profile {
             oauth_token: Some("browser-access".into()),
             oauth_refresh_token: Some("browser-refresh".into()),
@@ -695,7 +845,7 @@ Ask the customer to copy a new prompt from the MailerSend dashboard.";
         })
     }
 
-    fn no_browser() -> Result<config::Profile> {
+    fn no_browser(_run_code: Option<&str>) -> Result<config::Profile> {
         panic!("the browser sign in must not start when the claim brings a sign-in code")
     }
 
@@ -776,7 +926,8 @@ Ask the customer to copy a new prompt from the MailerSend dashboard.";
 
     #[test]
     fn browser_sign_in_is_refused_when_the_account_cannot_be_confirmed() {
-        let mock = setup_mock(false, "owner@example.com", None);
+        // Without a run code the customer picks the account on the approval page.
+        let mock = setup_mock_with(false, false, "owner@example.com", None);
 
         let (res, cfg, _) = run_setup_login(mock, "mss_good", browser_profile);
 
@@ -811,5 +962,171 @@ Ask the customer to copy a new prompt from the MailerSend dashboard.";
             Wrap::try_parse_from(["x", "login", "--setup-code", "mss_a", "--method", "token"])
                 .is_err()
         );
+    }
+
+    #[test]
+    fn approval_with_the_run_code_is_trusted_when_the_api_returns_no_account_id() {
+        // With the run code the server fixes the account on the approval page.
+        let mock = setup_mock(false, "owner@example.com", None);
+        let mut seen = None;
+
+        let (res, cfg, _) = run_setup_login(mock, "mss_good", |rc| {
+            seen = rc.map(str::to_string);
+            browser_profile(rc)
+        });
+
+        res.unwrap();
+        assert_eq!(seen.as_deref(), Some("msr_run"));
+        assert!(cfg.profiles.contains_key("default"));
+    }
+
+    const MS: Duration = Duration::from_millis(1);
+
+    /// The app's device code and token endpoints. `polls` answers the token
+    /// polls in order; the last one repeats.
+    fn device_mock(expires_in: i64, polls: &'static [&'static str]) -> Mock {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let n = AtomicUsize::new(0);
+        Mock::scripted(move |cap| match cap.path() {
+            "/oauth/device/code" => Reply::json(json!({
+                "device_code": "dev-1",
+                "user_code": "BCDF-GHJK",
+                "verification_uri": "https://app.example.test/agent-setup/approve",
+                "verification_uri_complete": "https://app.example.test/agent-setup/approve?user_code=BCDF-GHJK",
+                "expires_in": expires_in,
+                "interval": 1
+            })),
+            "/oauth/token" => {
+                let i = n.fetch_add(1, Ordering::SeqCst).min(polls.len() - 1);
+                match polls[i] {
+                    "ok" => Reply::json(json!({
+                        "access_token": "device-access", "refresh_token": "device-refresh",
+                        "expires_in": 3600
+                    })),
+                    error => Reply::status(
+                        400,
+                        json!({
+                            "error": error, "error_description": format!("{error} from the server")
+                        }),
+                    ),
+                }
+            }
+            other => Reply::status(404, json!({"message": format!("no route {other}")})),
+        })
+    }
+
+    fn run_device_login(
+        mock: Mock,
+        run_code: Option<&str>,
+    ) -> (Result<config::Profile>, Vec<Captured>) {
+        let base = mock.base.clone();
+        let res = with_config_dir(|| {
+            std::env::set_var("MAILERSEND_APP_BASE_URL", &base);
+            let res = device_login(run_code, MS);
+            std::env::remove_var("MAILERSEND_APP_BASE_URL");
+            res
+        });
+        (res, mock.finish())
+    }
+
+    #[test]
+    fn device_login_waits_until_the_customer_approves() {
+        let mock = device_mock(
+            600,
+            &["authorization_pending", "authorization_pending", "ok"],
+        );
+
+        let (res, reqs) = run_device_login(mock, Some("msr_run"));
+
+        let prof = res.unwrap();
+        assert_eq!(prof.oauth_token.as_deref(), Some("device-access"));
+        assert_eq!(prof.oauth_refresh_token.as_deref(), Some("device-refresh"));
+
+        assert_eq!(reqs[0].path(), "/oauth/device/code");
+        let start = parse_query(&reqs[0].body);
+        assert_eq!(start["client_id"], config::OAUTH_CLIENT_ID);
+        assert_eq!(start["run_code"], "msr_run");
+        assert_eq!(
+            start["scope"].split_whitespace().collect::<Vec<_>>(),
+            config::OAUTH_SCOPES.split_whitespace().collect::<Vec<_>>()
+        );
+
+        assert_eq!(reqs.len(), 4, "three polls");
+        let poll = parse_query(&reqs[3].body);
+        assert_eq!(
+            poll["grant_type"],
+            "urn:ietf:params:oauth:grant-type:device_code"
+        );
+        assert_eq!(poll["client_id"], config::OAUTH_CLIENT_ID);
+        assert_eq!(poll["device_code"], "dev-1");
+    }
+
+    #[test]
+    fn device_login_without_a_run_code_sends_none() {
+        let mock = device_mock(600, &["ok"]);
+
+        let (res, reqs) = run_device_login(mock, None);
+
+        res.unwrap();
+        assert!(!parse_query(&reqs[0].body).contains_key("run_code"));
+    }
+
+    #[test]
+    fn device_login_waits_longer_after_slow_down() {
+        let mock = device_mock(600, &["slow_down", "ok"]);
+        let started = Instant::now();
+
+        let (res, _) = run_device_login(mock, None);
+
+        res.unwrap();
+        // 1 unit before the first poll, then 1 + 5 after slow_down.
+        assert!(started.elapsed() >= 7 * MS, "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn device_login_stops_when_the_customer_denies() {
+        let mock = device_mock(600, &["authorization_pending", "access_denied"]);
+
+        let (res, reqs) = run_device_login(mock, None);
+
+        let err = res.unwrap_err().to_string();
+        assert!(err.contains("did not approve"), "{err}");
+        assert_eq!(reqs.len(), 3, "no poll after the denial");
+    }
+
+    #[test]
+    fn device_login_stops_when_the_code_expires() {
+        for (expires_in, polls) in [
+            (600, &["expired_token"][..]),
+            // The server keeps saying pending past the expiry.
+            (0, &["authorization_pending"][..]),
+        ] {
+            let mock = device_mock(expires_in, polls);
+
+            let (res, _) = run_device_login(mock, None);
+
+            let err = res.unwrap_err().to_string();
+            assert!(err.contains("expired"), "{expires_in}: {err}");
+        }
+    }
+
+    #[test]
+    fn device_login_shows_an_unexpected_error_from_the_server() {
+        let mock = device_mock(600, &["invalid_client"]);
+
+        let (res, _) = run_device_login(mock, None);
+
+        let err = res.unwrap_err().to_string();
+        assert!(err.contains("invalid_client from the server"), "{err}");
+    }
+
+    #[test]
+    fn unknown_login_method_lists_the_device_method() {
+        with_config_dir(|| {
+            let err = login(&ctx(false), "magic".into(), String::new())
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("'device'"), "{err}");
+        });
     }
 }

@@ -87,6 +87,16 @@ mailersend auth login
 
 The command opens the browser and authorizes the CLI with your MailerSend account. You do not create or paste tokens - the CLI does this for you. The CLI refreshes OAuth tokens automatically when they expire.
 
+### Machine without a browser
+
+On a server, in a container or over SSH, sign in with a code instead:
+
+```bash
+mailersend auth login --method device
+```
+
+The CLI prints a link and a short code, and waits. Open the link in a browser on any machine, check that the code matches and approve the sign in. The link expires after 10 minutes.
+
 ### API Token
 
 You can also authenticate with an API token:
@@ -105,7 +115,7 @@ The "Copy prompt" card in the MailerSend dashboard gives your coding agent a pro
 mailersend auth login --setup-code mss_...
 ```
 
-The code works once and expires after 10 minutes. On the machine where you copied the prompt, the CLI signs in without a browser. On another machine it asks you to approve the sign in in the browser. The CLI checks that the sign in is for the user and the account of the code, and saves nothing if it is not. After the sign in it prints the next setup steps. See [Agent setup](#agent-setup).
+The code works once and expires after 10 minutes. On the machine where you copied the prompt, the CLI signs in without a browser. On another machine it prints a link and a code like `--method device`, and waits until you approve the sign in in the browser. The approval page offers only the account of the code. The CLI checks that the sign in is for the user and the account of the code, and saves nothing if it is not. After the sign in it prints the next setup steps. See [Agent setup](#agent-setup).
 
 ### Auth status and logout
 
@@ -716,7 +726,24 @@ mailersend quota
 ```bash
 # Plan, email usage, rate limits, resource limits and add-ons
 mailersend account
+
+# Approval status: can the approval form be sent, what is missing first,
+# the allowed answers and the answers saved before
+mailersend account approval
+
+# Send the approval form (only the given answers are sent)
+mailersend account approval submit \
+  --website https://example.com \
+  --about-company "We sell handmade furniture online and ship across Europe." \
+  --types transactional,marketing \
+  --use-case "Order confirmations, shipping updates and a monthly newsletter" \
+  --marketing-sources Website \
+  --marketing-opt-in-urls https://example.com/newsletter \
+  --double-opt-in yes \
+  --double-opt-in-consent "Sign-ups confirm by clicking a link in an email"
 ```
+
+Email examples can be added to the form in the app only.
 
 ### Email Verification
 

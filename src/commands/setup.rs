@@ -200,7 +200,12 @@ fn checklist_rows(body: &Value) -> Vec<Vec<String>> {
         .map(|steps| {
             steps
                 .iter()
-                .map(|s| vec![jstr(s, "step"), jstr(s, "status")])
+                .map(|s| {
+                    let status = Some(jstr(s, "status"))
+                        .filter(|st| !st.is_empty())
+                        .unwrap_or_else(|| "waiting".to_string());
+                    vec![jstr(s, "step"), status]
+                })
                 .collect()
         })
         .unwrap_or_default()
@@ -742,6 +747,22 @@ mod tests {
         assert_eq!(checklist_rows(&json!({"data": steps.clone()})), want);
         assert_eq!(checklist_rows(&json!({"data": {"steps": steps}})), want);
         assert!(checklist_rows(&json!({})).is_empty());
+    }
+
+    // The server lists every step, with a null status until someone reports it.
+    #[test]
+    fn checklist_shows_waiting_for_steps_nobody_reported() {
+        let body = json!({"data": {"steps": [
+            {"step": "templates_created", "status": null},
+            {"step": "mcp_installed"}
+        ]}});
+
+        let statuses: Vec<String> = checklist_rows(&body)
+            .into_iter()
+            .map(|r| r[1].clone())
+            .collect();
+
+        assert_eq!(statuses, ["waiting", "waiting"]);
     }
 
     // ------------------------------------------------------ test email
