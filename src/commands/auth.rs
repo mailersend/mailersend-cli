@@ -365,6 +365,7 @@ so the sign in needs an approval in the browser."
 
     confirm_identity(&prof, &claim, ctx.verbose, trusted)?;
     prof.setup_run_code = run_code;
+    prof.setup_billing_url = Some(jstr(&claim, "billing_url")).filter(|s| !s.is_empty());
 
     let prof_name = profile_name(ctx);
     let mut cfg = config::load()?;
@@ -792,6 +793,7 @@ Ask the customer to copy a new prompt from the MailerSend dashboard.";
                     "user_email": "owner@example.com",
                     "account": {"id": "acc123", "name": "Acme"},
                     "run_code": "msr_run",
+                    "billing_url": "https://app.example.test/billing",
                     "instructions": "# MailerSend setup\n\nNext steps."
                 });
                 if sign_in_code {
@@ -861,6 +863,10 @@ Ask the customer to copy a new prompt from the MailerSend dashboard.";
         assert_eq!(prof.oauth_token.as_deref(), Some("access-1"));
         assert_eq!(prof.oauth_refresh_token.as_deref(), Some("refresh-1"));
         assert_eq!(prof.setup_run_code.as_deref(), Some("msr_run"));
+        assert_eq!(
+            prof.setup_billing_url.as_deref(),
+            Some("https://app.example.test/billing")
+        );
 
         assert_eq!(reqs[0].path(), "/agent-setup/claim");
         assert_eq!(reqs[0].json(), json!({"code": "mss_good"}));

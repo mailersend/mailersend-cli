@@ -77,6 +77,23 @@ proves they work: the API key, or with --smtp the SMTP username and password."
         #[arg(long, default_value = "60s", value_parser = parse_duration)]
         timeout: Duration,
     },
+    /// Print the link to choose a subscription plan
+    #[command(
+        long_about = "Print the link to the billing page with a plan preselected, for \
+the customer to open. The app rounds the quota up to the nearest plan step. Nothing is bought \
+and no request is sent."
+    )]
+    Plan {
+        /// plan to preselect
+        #[arg(long, value_enum)]
+        plan: Plan,
+        /// emails a month, rounded up by the app to a plan step
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        quota: u64,
+        /// billing interval (default: the billing page's own)
+        #[arg(long, value_enum)]
+        interval: Option<Interval>,
+    },
     /// Add the MailerSend MCP server to your coding agent
     #[command(
         long_about = "Add the MailerSend MCP server to the config of your coding agent. \
@@ -131,6 +148,23 @@ pub fn run(ctx: &Ctx, cmd: Cmd) -> Result<()> {
             &env_prefix,
             timeout,
         ),
+        Sub::Plan {
+            plan,
+            quota,
+            interval,
+        } => {
+            let url = plan_url(
+                &config::setup_billing_url(ctx.profile.as_deref()),
+                plan,
+                quota,
+                interval,
+            );
+            if ctx.json {
+                return output::json(&json!({ "url": url }));
+            }
+            println!("{url}");
+            Ok(())
+        }
         Sub::Mcp { agent, dir } => mcp(ctx, agent, &dir),
     }
 }
@@ -209,6 +243,39 @@ fn checklist_rows(body: &Value) -> Vec<Vec<String>> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+// ---------------------------------------------------------------- plan
+
+#[derive(Clone, Copy, Debug, PartialEq, ValueEnum)]
+enum Plan {
+    Hobby,
+    Starter,
+    Professional,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, ValueEnum)]
+enum Interval {
+    Month,
+    Year,
+}
+
+/// The billing page with the plan preselected.
+fn plan_url(billing_url: &str, plan: Plan, quota: u64, interval: Option<Interval>) -> String {
+    fn value(v: &impl ValueEnum) -> String {
+        v.to_possible_value()
+            .map(|p| p.get_name().to_string())
+            .unwrap_or_default()
+    }
+    let join = if billing_url.contains('?') { '&' } else { '?' };
+    let mut url = format!(
+        "{billing_url}{join}open=1&plan={}&quota={quota}",
+        value(&plan)
+    );
+    if let Some(interval) = interval {
+        url.push_str(&format!("&interval={}", value(&interval)));
+    }
+    url
 }
 
 // ---------------------------------------------------------- test email
@@ -1173,5 +1240,51 @@ mod tests {
             assert!(err.contains(choice), "{err}");
         }
         assert!(std::fs::read_dir(&dir).unwrap().next().is_none());
+    }
+
+    // ------------------------------------------------------------ plan
+
+    #[test]
+    fn plan_url_preselects_the_plan_quota_and_interval() {
+        let base = "https://app.example.test/billing";
+
+        assert_eq!(
+            plan_url(base, Plan::Starter, 50000, Some(Interval::Year)),
+            "https://app.example.test/billing?open=1&plan=starter&quota=50000&interval=year"
+        );
+        assert_eq!(
+            plan_url(base, Plan::Hobby, 3000, None),
+            "https://app.example.test/billing?open=1&plan=hobby&quota=3000"
+        );
+        assert_eq!(
+            plan_url(
+                "https://app.example.test/billing?ref=cli",
+                Plan::Professional,
+                1,
+                None
+            ),
+            "https://app.example.test/billing?ref=cli&open=1&plan=professional&quota=1"
+        );
+    }
+
+    #[test]
+    fn plan_takes_only_known_plans_intervals_and_a_positive_quota() {
+        let parse = |args: &[&str]| Wrap::try_parse_from([&["x", "plan"][..], args].concat());
+
+        assert!(parse(&["--plan", "starter", "--quota", "50000"]).is_ok());
+        assert!(parse(&[
+            "--plan",
+            "starter",
+            "--quota",
+            "50000",
+            "--interval",
+            "month"
+        ])
+        .is_ok());
+        assert!(parse(&["--plan", "free", "--quota", "500"]).is_err());
+        assert!(parse(&["--plan", "starter", "--quota", "0"]).is_err());
+        assert!(parse(&["--plan", "starter", "--quota", "-5"]).is_err());
+        assert!(parse(&["--plan", "starter", "--quota", "500", "--interval", "week"]).is_err());
+        assert!(parse(&["--plan", "starter"]).is_err(), "quota is required");
     }
 }

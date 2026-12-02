@@ -27,6 +27,9 @@ pub struct Profile {
     /// without the OAuth token it was issued with.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub setup_run_code: Option<String>,
+    /// The app's billing page from the setup claim, for `setup plan`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup_billing_url: Option<String>,
 }
 
 /// The app host, for OAuth and the setup code claim. `MAILERSEND_APP_BASE_URL`
@@ -155,6 +158,16 @@ pub fn setup_run_code(profile_override: Option<&str>) -> Option<String> {
     prof.setup_run_code.filter(|c| !c.is_empty())
 }
 
+/// The billing page saved at sign in, or the app's billing page.
+pub fn setup_billing_url(profile_override: Option<&str>) -> String {
+    load()
+        .ok()
+        .and_then(|cfg| resolve_profile(&cfg, profile_override).ok())
+        .and_then(|(_, prof)| prof.setup_billing_url)
+        .filter(|u| !u.is_empty())
+        .unwrap_or_else(|| format!("{}/billing", app_base_url()))
+}
+
 /// Token resolution: env var MAILERSEND_API_TOKEN > profile override > active
 /// profile. OAuth tokens close to expiry are refreshed and persisted.
 pub fn get_token(profile_override: Option<&str>) -> Result<String> {
@@ -184,6 +197,7 @@ pub fn get_token(profile_override: Option<&str>) -> Result<String> {
                         Ok(mut refreshed) => {
                             // The refresh response knows nothing about the setup run.
                             refreshed.setup_run_code = prof.setup_run_code.clone();
+                            refreshed.setup_billing_url = prof.setup_billing_url.clone();
                             let token = refreshed.oauth_token.clone().unwrap_or_default();
                             cfg.profiles.insert(name, refreshed);
                             let _ = save(&cfg);
@@ -396,6 +410,7 @@ mod tests {
                     oauth_refresh_token: Some("old-refresh".into()),
                     oauth_expires_at: Some("2020-01-01T00:00:00Z".into()),
                     setup_run_code: Some("msr_run".into()),
+                    setup_billing_url: Some("https://app.example.test/billing".into()),
                     ..Profile::default()
                 },
             );
@@ -414,6 +429,37 @@ mod tests {
         let prof = &saved.profiles["default"];
         assert_eq!(prof.oauth_refresh_token.as_deref(), Some("new-refresh"));
         assert_eq!(prof.setup_run_code.as_deref(), Some("msr_run"));
+        assert_eq!(
+            prof.setup_billing_url.as_deref(),
+            Some("https://app.example.test/billing")
+        );
+    }
+
+    #[test]
+    fn billing_url_is_the_saved_one_or_the_app_billing_page() {
+        let (saved, fallback) = with_config_dir(|| {
+            let mut cfg = Config {
+                active_profile: "setup".into(),
+                ..Config::default()
+            };
+            cfg.profiles.insert(
+                "setup".into(),
+                Profile {
+                    setup_billing_url: Some("https://app.example.test/billing".into()),
+                    ..Profile::default()
+                },
+            );
+            cfg.profiles.insert("plain".into(), Profile::default());
+            save(&cfg).unwrap();
+
+            std::env::set_var("MAILERSEND_APP_BASE_URL", "https://branch.example.test");
+            let urls = (setup_billing_url(None), setup_billing_url(Some("plain")));
+            std::env::remove_var("MAILERSEND_APP_BASE_URL");
+            urls
+        });
+
+        assert_eq!(saved, "https://app.example.test/billing");
+        assert_eq!(fallback, "https://branch.example.test/billing");
     }
 }
 

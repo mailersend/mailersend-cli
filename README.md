@@ -959,6 +959,10 @@ mailersend setup test-email --domain yourdomain.com --env-file .env
 # Send it through SMTP with the credentials saved in an env file
 mailersend setup test-email --domain yourdomain.com --env-file .env --smtp
 
+# Print the link to choose a plan, preselected (the quota is rounded up to a plan step)
+mailersend setup plan --plan starter --quota 50000
+mailersend setup plan --plan professional --quota 250000 --interval year
+
 # Add the MailerSend MCP server to your coding agent (Claude Code, Cursor or VS Code)
 mailersend setup mcp
 mailersend setup mcp --agent cursor
@@ -966,6 +970,7 @@ mailersend setup mcp --agent cursor
 
 - `setup step` uses the run code saved at sign in. A report that fails is only a warning and the command still succeeds, so the setup carries on.
 - `setup test-email` always sends to the address of the signed in user. There is no flag for another recipient.
+- `setup plan` only prints a link. Nothing is bought until the customer confirms on the billing page. The plan is `hobby`, `starter` or `professional`, the interval `month` or `year`.
 - `setup mcp` detects the agent from the terminal it runs in and writes `.mcp.json`, `.cursor/mcp.json` or `.vscode/mcp.json` in the current folder. Other servers in the file stay as they are. No credentials are written: the MCP server asks you to log in on first use.
 
 `--save-to` on `token create` and `smtp create` keeps new credentials out of the agent chat: the value goes to the file only, also with `--json` and `--verbose`. An existing variable in the file is replaced and every other line stays as it is. A new file is created readable only by you. The CLI warns when the file is not ignored by git.
