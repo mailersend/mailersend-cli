@@ -553,7 +553,8 @@ mod tests {
             "newdomain.com",
             &[
                 ("return_path_subdomain", "rp".to_string()),
-                ("custom_tracking_subdomain", "track".to_string()),
+                ("custom_tracking_subdomain", String::new()),
+                ("inbound_routing_subdomain", "in".to_string()),
             ],
         )
         .expect("add");
@@ -564,7 +565,11 @@ mod tests {
         let body: Value = serde_json::from_str(&cap.body).expect("json body");
         assert_eq!(body["name"], "newdomain.com");
         assert_eq!(body["return_path_subdomain"], "rp");
-        assert_eq!(body["custom_tracking_subdomain"], "track");
+        assert_eq!(body["inbound_routing_subdomain"], "in");
+        assert!(
+            body.get("custom_tracking_subdomain").is_none(),
+            "an empty subdomain is left out: {body}"
+        );
     }
 
     #[test]
