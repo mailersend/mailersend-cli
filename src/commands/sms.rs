@@ -504,8 +504,8 @@ fn send_body(
     Ok(body)
 }
 
-fn send(ctx: &Ctx, client: &Client, body: &Value) -> Result<()> {
-    let resp = client.request_full("POST", "/sms", &[], Some(body))?;
+/// The SMS message ID and whether sending is paused, from the 202 headers.
+fn send_headers(resp: &api::ApiResponse) -> (Option<String>, bool) {
     let id = resp
         .header("x-sms-message-id")
         .filter(|s| !s.is_empty())
@@ -513,6 +513,12 @@ fn send(ctx: &Ctx, client: &Client, body: &Value) -> Result<()> {
     let paused = resp
         .header("x-sms-send-paused")
         .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+    (id, paused)
+}
+
+fn send(ctx: &Ctx, client: &Client, body: &Value) -> Result<()> {
+    let resp = client.request_full("POST", "/sms", &[], Some(body))?;
+    let (id, paused) = send_headers(&resp);
 
     if ctx.json {
         let mut out = json!({ "status": "sent" });
@@ -1375,7 +1381,10 @@ mod tests {
             c
         };
         let body = json!({"from": "+1", "to": ["+2"], "text": "x"});
-        send(&test_ctx(true), &client, &body).unwrap();
+        let resp = client
+            .request_full("POST", "/sms", &[], Some(&body))
+            .unwrap();
         handle.join().unwrap();
+        assert_eq!(send_headers(&resp), (Some("sms-1".to_string()), true));
     }
 }
