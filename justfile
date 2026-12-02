@@ -10,11 +10,11 @@ release-plan:
     @git pull --tags -f
     @just _vesnik plan
 
-# Release main: vesnik picks the version (minor if the model gives none) and writes the notes
+# Release main: vesnik picks the version and writes the notes, and you accept or change them
 release:
     @git checkout main
     @git pull --tags -f
-    @just _publish-release --default-bump minor
+    @just _publish-release
     @just _open "https://github.com/mailersend/mailersend-cli/actions/workflows/release.yml"
 
 # Release main as a patch version
@@ -39,9 +39,9 @@ _vesnik +args:
     echo "vesnik not found: install it or use the Nix dev shell (nix develop)." >&2
     exit 1
 
-# Release with vesnik, or by hand when vesnik is missing or fails before tagging.
+# Release with vesnik, or by hand only when neither vesnik nor Nix is installed.
 [private]
-_publish-release +flags:
+_publish-release *flags:
     #!/usr/bin/env bash
     # vesnik bumps Cargo.toml, commits, tags, pushes and publishes the GitHub Release.
     # The tag push starts release.yml, which builds and uploads the binaries.
@@ -55,12 +55,14 @@ _publish-release +flags:
             0) exit 0 ;;
             3) echo "Release aborted; nothing was tagged." >&2; exit 1 ;;
             4) echo "The tag is pushed but the GitHub Release failed. Run: vesnik renote <tag>, then re-run the failed jobs of release.yml." >&2; exit 1 ;;
-            *) echo "vesnik failed before tagging; falling back to the manual release." >&2 ;;
+            # Includes a model failure, which .vesnik.yaml stops on (ai.on_error: fail),
+            # so an empty-notes manual release must not follow.
+            *) echo "vesnik failed before tagging; nothing was released. Fix the error above and run the release again." >&2; exit 1 ;;
         esac
     fi
     just _manual-release
 
-# The release without vesnik: the same commit, tag and empty GitHub Release.
+# The release without vesnik (neither vesnik nor Nix installed): the same commit, tag and empty GitHub Release.
 [private]
 _manual-release:
     #!/usr/bin/env bash
