@@ -1,6 +1,5 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -66,9 +65,15 @@ pub fn dir() -> Result<PathBuf> {
             return Ok(PathBuf::from(xdg).join("mailersend"));
         }
     }
+    // PowerShell and cmd on Windows set no HOME. The home folder is the same
+    // one Git Bash uses as HOME, so every shell reads the same config.
     let home = std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
         .map(PathBuf::from)
-        .ok_or_else(|| anyhow!("could not determine home directory"))?;
+        .or_else(std::env::home_dir)
+        .ok_or_else(|| {
+            anyhow!("could not determine the home folder: set HOME or XDG_CONFIG_HOME")
+        })?;
     Ok(home.join(".config").join("mailersend"))
 }
 
@@ -198,11 +203,9 @@ pub fn get_token(profile_override: Option<&str>) -> Result<String> {
 
 /// Exchanges a refresh token for a new access token.
 pub fn refresh_oauth_token(refresh_token: &str) -> Result<Profile> {
-    let agent = ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(30))
-        .build();
-    let resp = agent
-        .post(&oauth_token_url())
+    let url = oauth_token_url();
+    let resp = crate::http::agent(&url)
+        .post(&url)
         .send_form(&[
             ("grant_type", "refresh_token"),
             ("client_id", OAUTH_CLIENT_ID),
@@ -244,6 +247,77 @@ mod tests {
     use super::*;
     use crate::testutil::{with_config_dir, Mock};
     use serde_json::json;
+
+    /// Runs `f` with the env variables set (`None` = unset) and puts the old
+    /// values back.
+    fn with_env<T>(vars: &[(&str, Option<&str>)], f: impl FnOnce() -> T) -> T {
+        let _guard = crate::api::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let old: Vec<_> = vars
+            .iter()
+            .map(|(k, _)| (*k, std::env::var_os(k)))
+            .collect();
+        for (k, v) in vars {
+            match v {
+                Some(v) => std::env::set_var(k, v),
+                None => std::env::remove_var(k),
+            }
+        }
+        let out = f();
+        for (k, v) in old {
+            match v {
+                Some(v) => std::env::set_var(k, v),
+                None => std::env::remove_var(k),
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn config_dir_prefers_xdg_config_home() {
+        let got = with_env(
+            &[
+                ("XDG_CONFIG_HOME", Some("/xdg")),
+                ("HOME", Some("/home/ann")),
+            ],
+            dir,
+        );
+
+        assert_eq!(got.unwrap(), PathBuf::from("/xdg").join("mailersend"));
+    }
+
+    #[test]
+    fn config_dir_uses_home_without_xdg_config_home() {
+        let got = with_env(
+            &[("XDG_CONFIG_HOME", None), ("HOME", Some("/home/ann"))],
+            dir,
+        );
+
+        assert_eq!(
+            got.unwrap(),
+            PathBuf::from("/home/ann")
+                .join(".config")
+                .join("mailersend")
+        );
+    }
+
+    // PowerShell and cmd on Windows set neither variable.
+    #[test]
+    fn config_dir_falls_back_to_the_home_folder_without_home() {
+        for home in [None, Some("")] {
+            let (got, folder) = with_env(&[("XDG_CONFIG_HOME", None), ("HOME", home)], || {
+                (dir(), std::env::home_dir())
+            });
+
+            let folder = folder.expect("the test machine has a home folder");
+            assert_eq!(
+                got.unwrap(),
+                folder.join(".config").join("mailersend"),
+                "HOME={home:?}"
+            );
+        }
+    }
 
     #[test]
     fn app_urls_follow_the_base_url_override() {

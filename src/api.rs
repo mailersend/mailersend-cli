@@ -206,9 +206,7 @@ impl Client {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| DEFAULT_BASE_URL.to_string());
         Client {
-            agent: ureq::AgentBuilder::new()
-                .timeout(Duration::from_secs(30))
-                .build(),
+            agent: crate::http::agent(&base_url),
             token,
             base_url,
             verbose,

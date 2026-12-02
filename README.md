@@ -24,6 +24,8 @@ Windows (PowerShell):
 powershell -ExecutionPolicy Bypass -c "irm https://github.com/mailersend/mailersend-cli/releases/latest/download/mailersend-installer.ps1 | iex"
 ```
 
+The Linux build is static, so it runs on any distribution: Alpine, and older ones like Ubuntu 20.04, Debian 11, RHEL 8 and Amazon Linux 2. The installer picks it when the system glibc is older than 2.35 or the system uses musl.
+
 ### GitHub Releases
 
 Download binaries for Linux, macOS, and Windows from the [releases page](https://github.com/mailersend/mailersend-cli/releases).
@@ -145,6 +147,21 @@ export MAILERSEND_API_TOKEN="mlsn.your_token_here"
 ```
 
 Token resolution order: `MAILERSEND_API_TOKEN` env var > `--profile` flag > active profile > the first profile by name when no profile is active. Inside a profile, an API token is used before an OAuth token.
+
+### Config file
+
+Profiles are stored in `~/.config/mailersend/config.yaml`, or in `$XDG_CONFIG_HOME/mailersend/config.yaml` when `XDG_CONFIG_HOME` is set. On Windows the file is in `.config\mailersend` in your user folder, the same file for PowerShell, cmd and Git Bash.
+
+## Proxy and certificates
+
+The CLI sends requests through the proxy in `https_proxy`, `http_proxy` or `all_proxy` (upper case works too). Only `http://` proxies are supported. A user name and password in the proxy URL are sent to the proxy. Hosts in `no_proxy` are reached directly: a host, a domain like `.example.com`, or `*` for every host.
+
+```bash
+export https_proxy=http://proxy.example.com:3128
+export no_proxy=localhost,.internal.example.com
+```
+
+The CLI trusts its bundled certificates and the system ones: the Windows certificate store, the macOS keychain, or the CA bundle on Linux. A proxy that inspects TLS works when its CA is in the system store. `SSL_CERT_FILE` and `SSL_CERT_DIR` replace the system certificates with the ones in that file or folder; the bundled ones stay.
 
 ## Global flags
 

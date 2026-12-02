@@ -267,10 +267,9 @@ fn profile_name(ctx: &Ctx) -> String {
 /// Claims the setup code. It works once: whatever happens after this call,
 /// the customer needs a new prompt to try again.
 fn claim_setup_code(code: &str) -> Result<Value> {
-    let resp = ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(30))
-        .build()
-        .post(&config::setup_claim_url())
+    let url = config::setup_claim_url();
+    let resp = crate::http::agent(&url)
+        .post(&url)
         .set("Accept", "application/json")
         .set(
             "User-Agent",
@@ -446,7 +445,8 @@ fn exchange_code_for_tokens(
 /// POSTs a grant to the Passport token endpoint and turns the access and
 /// refresh tokens into a profile.
 fn request_tokens(form: &[(&str, &str)]) -> Result<config::Profile> {
-    let resp = ureq::post(&config::oauth_token_url()).send_form(form);
+    let url = config::oauth_token_url();
+    let resp = crate::http::agent(&url).post(&url).send_form(form);
 
     let resp = match resp {
         Ok(r) => r,

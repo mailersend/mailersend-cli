@@ -21,6 +21,9 @@ lettre = { version = "0.11", default-features = false, features = ["smtp-transpo
 libc = "0.2"
 rand = "0.8"
 ratatui = "0.29"
+# The same rustls as ureq, to give it a root store with the system certificates
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "0.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml = "0.9"
@@ -29,6 +32,7 @@ tiny_http = "0.12"
 unicode-width = "0.2"
 ureq = { version = "2", features = ["json"] }
 webbrowser = "1"
+webpki-roots = "1"
 
 [profile.release]
 lto = true
