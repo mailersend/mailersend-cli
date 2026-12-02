@@ -176,6 +176,7 @@ impl App {
                 Msg::EmailDomains(Err(e)) => {
                     self.emails.loading = false;
                     self.emails.loading_domains = false;
+                    self.emails.table.set_loading(false);
                     self.err = Some(e.to_string());
                 }
                 Msg::Emails(Ok(items)) => self.emails.set_loaded(items),
@@ -654,5 +655,44 @@ mod tests {
         assert!(s.contains("ann@example.org"));
         assert!(s.contains("delivered"));
         drop(mock);
+    }
+
+    fn email_table_text(app: &App) -> String {
+        app.emails
+            .table
+            .lines()
+            .iter()
+            .flat_map(|l| l.spans.iter().map(|s| s.content.to_string()))
+            .collect()
+    }
+
+    /// Opens the Email Log the way fetch_active does, then delivers the domain result.
+    fn email_log_after(msg: Msg) -> (App, crate::testutil::Mock) {
+        let mock = crate::testutil::Mock::fixed(json!({}));
+        let mut app = App::new(mock.client.clone(), "test".into());
+        app.active = ViewType::Emails;
+        app.emails.loading = true;
+        app.emails.loading_domains = true;
+        app.emails.table.set_loading(true);
+        app.tx.send(msg).unwrap();
+        app.drain_msgs();
+        (app, mock)
+    }
+
+    #[test]
+    fn email_log_without_domains_stops_loading() {
+        let (app, _mock) = email_log_after(Msg::EmailDomains(Ok(vec![])));
+        assert_eq!(
+            email_table_text(&app),
+            views::emails::EMPTY_NO_DOMAINS,
+            "no domains message instead of Loading..."
+        );
+    }
+
+    #[test]
+    fn email_log_domain_error_stops_loading() {
+        let (app, _mock) = email_log_after(Msg::EmailDomains(Err(anyhow::anyhow!("boom"))));
+        assert!(!email_table_text(&app).contains("Loading"));
+        assert_eq!(app.err.as_deref(), Some("boom"));
     }
 }

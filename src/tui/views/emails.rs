@@ -128,6 +128,7 @@ impl View {
     pub fn no_domains(&mut self) {
         self.loading = false;
         self.loading_domains = false;
+        self.table.set_loading(false);
         self.table.set_empty_msg(EMPTY_NO_DOMAINS);
     }
 
