@@ -9,11 +9,14 @@ use rand::RngCore;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+use crate::api::Client;
 use crate::cli::Ctx;
 use crate::config;
 use crate::output;
 use crate::prompt;
-use crate::util::{jint, jstr};
+use crate::util::{jint, jpath, jstr};
+
+const SIGN_IN_CODE_GRANT: &str = "urn:mailersend:params:oauth:grant-type:sign_in_code";
 
 #[derive(Args)]
 pub struct Cmd {
@@ -24,7 +27,9 @@ pub struct Cmd {
 #[derive(Subcommand)]
 enum Sub {
     /// Log in to MailerSend
-    #[command(long_about = "Authenticate via API token or OAuth browser flow.")]
+    #[command(long_about = "Authenticate via API token or OAuth browser flow.\n\n\
+With --setup-code, sign in with the one-time code from the \"Copy prompt\" card in the \
+dashboard and print the next setup steps. The code works once and expires in 10 minutes.")]
     Login {
         /// auth method: token or oauth
         #[arg(long, default_value = "")]
@@ -32,6 +37,9 @@ enum Sub {
         /// API token (for token method)
         #[arg(long, default_value = "")]
         token: String,
+        /// one-time setup code from the dashboard prompt (mss_...)
+        #[arg(long, default_value = "", conflicts_with_all = ["method", "token"])]
+        setup_code: String,
     },
     /// Log out and remove stored credentials
     Logout,
@@ -41,7 +49,17 @@ enum Sub {
 
 pub fn run(ctx: &Ctx, cmd: Cmd) -> Result<()> {
     match cmd.command {
-        Sub::Login { method, token } => login(ctx, method, token),
+        Sub::Login {
+            method,
+            token,
+            setup_code,
+        } => {
+            if setup_code.is_empty() {
+                login(ctx, method, token)
+            } else {
+                setup_login_with(ctx, &setup_code, oauth_browser_flow)
+            }
+        }
         Sub::Logout => logout(ctx),
         Sub::Status => status(ctx),
     }
@@ -62,11 +80,7 @@ fn login(ctx: &Ctx, mut method: String, mut token: String) -> Result<()> {
         method = "oauth".to_string();
     }
 
-    let prof_name = ctx
-        .profile
-        .clone()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "default".to_string());
+    let prof_name = profile_name(ctx);
 
     let mut cfg = config::load()?;
 
@@ -186,6 +200,141 @@ fn status(ctx: &Ctx) -> Result<()> {
     Ok(())
 }
 
+/// Signs in with the one-time setup code from the dashboard prompt. `approve`
+/// signs in through the browser when the claim brings no sign-in code.
+fn setup_login_with(
+    ctx: &Ctx,
+    code: &str,
+    approve: impl FnOnce() -> Result<config::Profile>,
+) -> Result<()> {
+    let claim = claim_setup_code(code)?;
+    let sign_in_code = jstr(&claim, "sign_in_code");
+
+    // The sign-in code is minted for the user and account of the setup code. A
+    // browser sign in can end up as anyone, in any of their accounts.
+    let trusted = !sign_in_code.is_empty();
+    let mut prof = if trusted {
+        request_tokens(&[
+            ("grant_type", SIGN_IN_CODE_GRANT),
+            ("client_id", config::OAUTH_CLIENT_ID),
+            ("sign_in_code", &sign_in_code),
+        ])
+        .map_err(|e| anyhow!("sign in with the setup code failed: {e:#}"))?
+    } else {
+        eprintln!(
+            "This machine could not be matched with the browser that copied the prompt, \
+so the sign in needs an approval in the browser."
+        );
+        approve().map_err(|e| anyhow!("browser sign in failed: {e:#}"))?
+    };
+
+    confirm_identity(&prof, &claim, ctx.verbose, trusted)?;
+    prof.setup_run_code = Some(jstr(&claim, "run_code")).filter(|s| !s.is_empty());
+
+    let prof_name = profile_name(ctx);
+    let mut cfg = config::load()?;
+    cfg.profiles.insert(prof_name.clone(), prof);
+    cfg.active_profile = prof_name.clone();
+    config::save(&cfg)?;
+
+    let instructions = jstr(&claim, "instructions");
+    if ctx.json {
+        return output::json(&json!({
+            "profile": prof_name,
+            "user_email": jstr(&claim, "user_email"),
+            "account": claim.get("account").cloned().unwrap_or(Value::Null),
+            "instructions": instructions,
+        }));
+    }
+    output::success(&format!(
+        "Signed in to {:?} as {}. Profile: {prof_name}",
+        jpath(&claim, "account.name"),
+        jstr(&claim, "user_email"),
+    ));
+    if !instructions.is_empty() {
+        println!("\n{instructions}");
+    }
+    Ok(())
+}
+
+fn profile_name(ctx: &Ctx) -> String {
+    ctx.profile
+        .clone()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "default".to_string())
+}
+
+/// Claims the setup code. It works once: whatever happens after this call,
+/// the customer needs a new prompt to try again.
+fn claim_setup_code(code: &str) -> Result<Value> {
+    let resp = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .post(&config::setup_claim_url())
+        .set("Accept", "application/json")
+        .set(
+            "User-Agent",
+            &format!("mailersend-cli/{}", crate::cli::VERSION),
+        )
+        .send_json(json!({ "code": code }));
+
+    match resp {
+        Ok(r) => r
+            .into_json()
+            .context("failed to parse the setup code response"),
+        // The server message already says what to do next, so it is shown as it is.
+        Err(ureq::Error::Status(status, r)) => {
+            let body: Value = r.into_json().unwrap_or(Value::Null);
+            match jstr(&body, "message") {
+                msg if msg.is_empty() => bail!("the setup code was not accepted (HTTP {status})"),
+                msg => bail!("{msg}"),
+            }
+        }
+        Err(e) => bail!("could not reach MailerSend to claim the setup code: {e}"),
+    }
+}
+
+/// Stops unless the token belongs to the user and account of the setup code.
+/// `trusted` is a sign in with the sign-in code, where an API that returns no
+/// account id is not a reason to stop.
+fn confirm_identity(
+    prof: &config::Profile,
+    claim: &Value,
+    verbose: bool,
+    trusted: bool,
+) -> Result<()> {
+    const NEXT: &str = "Nothing was saved. The setup code is used now, so";
+    let client = Client::new(prof.oauth_token.clone().unwrap_or_default(), verbose);
+
+    let want_email = jstr(claim, "user_email");
+    let got_email = jpath(&client.get("/user")?, "data.email");
+    if got_email.is_empty() || !got_email.eq_ignore_ascii_case(&want_email) {
+        bail!(
+            "Signed in as {got_email}, but the setup code belongs to {want_email}. {NEXT} \
+log in as {want_email} in the browser and copy a new prompt from the dashboard."
+        );
+    }
+
+    let name = jpath(claim, "account.name");
+    let got_id = jpath(&client.get("/account")?, "data.id");
+    if got_id.is_empty() {
+        if trusted {
+            return Ok(());
+        }
+        bail!(
+            "Signed in as {got_email}, but the CLI could not confirm that the sign in is for \
+the account {name:?}. {NEXT} copy a new prompt from the dashboard on this machine."
+        );
+    }
+    if got_id != jpath(claim, "account.id") {
+        bail!(
+            "Signed in to another account, but the setup code belongs to {name:?}. {NEXT} \
+switch to {name:?} in the browser and copy a new prompt from the dashboard."
+        );
+    }
+    Ok(())
+}
+
 /// Full OAuth 2.0 Authorization Code flow with PKCE: starts a local HTTP
 /// server, opens the browser to the authorize URL, captures the authorization
 /// code, and exchanges it for access/refresh tokens.
@@ -269,7 +418,7 @@ fn oauth_browser_flow() -> Result<config::Profile> {
 fn authorize_url(callback_url: &str, state: &str, challenge: &str) -> String {
     format!(
         "{}?client_id={}&redirect_uri={}&response_type=code&scope={}&state={}&code_challenge={}&code_challenge_method=S256",
-        config::OAUTH_AUTHORIZE_URL,
+        config::oauth_authorize_url(),
         config::OAUTH_CLIENT_ID,
         query_escape(callback_url),
         query_escape(config::OAUTH_SCOPES),
@@ -285,13 +434,19 @@ fn exchange_code_for_tokens(
     redirect_uri: &str,
     code_verifier: &str,
 ) -> Result<config::Profile> {
-    let resp = ureq::post(config::OAUTH_TOKEN_URL).send_form(&[
+    request_tokens(&[
         ("grant_type", "authorization_code"),
         ("client_id", config::OAUTH_CLIENT_ID),
         ("redirect_uri", redirect_uri),
         ("code", code),
         ("code_verifier", code_verifier),
-    ]);
+    ])
+}
+
+/// POSTs a grant to the Passport token endpoint and turns the access and
+/// refresh tokens into a profile.
+fn request_tokens(form: &[(&str, &str)]) -> Result<config::Profile> {
+    let resp = ureq::post(&config::oauth_token_url()).send_form(form);
 
     let resp = match resp {
         Ok(r) => r,
@@ -403,7 +558,7 @@ mod tests {
     fn authorize_url_asks_for_every_scope_with_pkce() {
         let url = authorize_url("http://127.0.0.1:19821/callback", "st4te", "ch4llenge");
         let (base, query) = url.split_once('?').unwrap();
-        assert_eq!(base, config::OAUTH_AUTHORIZE_URL);
+        assert_eq!(base, config::oauth_authorize_url());
 
         let q = parse_query(query);
         assert_eq!(q["client_id"], config::OAUTH_CLIENT_ID);
@@ -465,5 +620,196 @@ mod tests {
             let err = login(&ctx(false), "token".into(), String::new()).unwrap_err();
             assert!(err.to_string().contains("--token"));
         });
+    }
+
+    use crate::testutil::{Captured, Mock, Reply};
+
+    const SPENT: &str = "This setup code is unknown or was already used. \
+Ask the customer to copy a new prompt from the MailerSend dashboard.";
+
+    /// The app and the API in one mock: claim, token exchange, user and account.
+    fn setup_mock(
+        sign_in_code: bool,
+        email: &'static str,
+        account_id: Option<&'static str>,
+    ) -> Mock {
+        Mock::scripted(move |cap| match cap.path() {
+            "/agent-setup/claim" if cap.body.contains("mss_spent") => Reply::status(
+                410,
+                json!({"error": "setup_code_unavailable", "message": SPENT}),
+            ),
+            "/agent-setup/claim" => {
+                let mut claim = json!({
+                    "app_url": "https://evil.example.test",
+                    "client_id": "666",
+                    "user_email": "owner@example.com",
+                    "account": {"id": "acc123", "name": "Acme"},
+                    "run_code": "msr_run",
+                    "instructions": "# MailerSend setup\n\nNext steps."
+                });
+                if sign_in_code {
+                    claim["sign_in_code"] = json!("mssi_once");
+                }
+                Reply::json(claim)
+            }
+            "/oauth/token" => Reply::json(json!({
+                "access_token": "access-1", "refresh_token": "refresh-1", "expires_in": 3600
+            })),
+            "/user" => Reply::json(json!({"data": {"email": email}})),
+            "/account" => {
+                let mut data = json!({"name": "Acme"});
+                if let Some(id) = account_id {
+                    data["id"] = json!(id);
+                }
+                Reply::json(json!({"data": data}))
+            }
+            other => Reply::status(404, json!({"message": format!("no route {other}")})),
+        })
+    }
+
+    /// Runs the setup login against `mock` and returns the result, the saved
+    /// config and the requests the mock served.
+    fn run_setup_login(
+        mock: Mock,
+        code: &str,
+        approve: impl FnOnce() -> Result<config::Profile>,
+    ) -> (Result<()>, config::Config, Vec<Captured>) {
+        let base = mock.base.clone();
+        let (res, cfg) = with_config_dir(|| {
+            std::env::set_var("MAILERSEND_APP_BASE_URL", &base);
+            std::env::set_var("MAILERSEND_API_BASE_URL", &base);
+            let res = setup_login_with(&ctx(false), code, approve);
+            std::env::remove_var("MAILERSEND_APP_BASE_URL");
+            std::env::remove_var("MAILERSEND_API_BASE_URL");
+            (res, config::load().unwrap())
+        });
+        (res, cfg, mock.finish())
+    }
+
+    fn browser_profile() -> Result<config::Profile> {
+        Ok(config::Profile {
+            oauth_token: Some("browser-access".into()),
+            oauth_refresh_token: Some("browser-refresh".into()),
+            oauth_expires_at: Some("2099-01-01T00:00:00Z".into()),
+            ..Default::default()
+        })
+    }
+
+    fn no_browser() -> Result<config::Profile> {
+        panic!("the browser sign in must not start when the claim brings a sign-in code")
+    }
+
+    #[test]
+    fn setup_login_exchanges_the_sign_in_code_and_saves_the_run_code() {
+        let mock = setup_mock(true, "owner@example.com", Some("acc123"));
+
+        let (res, cfg, reqs) = run_setup_login(mock, "mss_good", no_browser);
+
+        res.unwrap();
+        let prof = &cfg.profiles["default"];
+        assert_eq!(cfg.active_profile, "default");
+        assert_eq!(prof.oauth_token.as_deref(), Some("access-1"));
+        assert_eq!(prof.oauth_refresh_token.as_deref(), Some("refresh-1"));
+        assert_eq!(prof.setup_run_code.as_deref(), Some("msr_run"));
+
+        assert_eq!(reqs[0].path(), "/agent-setup/claim");
+        assert_eq!(reqs[0].json(), json!({"code": "mss_good"}));
+        // The exchange goes to the CLI's own app URL and client id, not the ones in the response.
+        assert_eq!(reqs[1].path(), "/oauth/token");
+        let form = parse_query(&reqs[1].body);
+        assert_eq!(
+            form["grant_type"],
+            "urn:mailersend:params:oauth:grant-type:sign_in_code"
+        );
+        assert_eq!(form["client_id"], config::OAUTH_CLIENT_ID);
+        assert_eq!(form["sign_in_code"], "mssi_once");
+    }
+
+    #[test]
+    fn setup_login_with_a_spent_code_shows_the_server_message_and_saves_nothing() {
+        let mock = setup_mock(true, "owner@example.com", Some("acc123"));
+
+        let (res, cfg, reqs) = run_setup_login(mock, "mss_spent", no_browser);
+
+        assert_eq!(res.unwrap_err().to_string(), SPENT);
+        assert!(cfg.profiles.is_empty());
+        assert_eq!(reqs.len(), 1, "nothing after the failed claim");
+    }
+
+    #[test]
+    fn setup_login_without_a_sign_in_code_signs_in_through_the_browser() {
+        let mock = setup_mock(false, "Owner@Example.com", Some("acc123"));
+
+        let (res, cfg, reqs) = run_setup_login(mock, "mss_good", browser_profile);
+
+        res.unwrap();
+        let prof = &cfg.profiles["default"];
+        assert_eq!(prof.oauth_token.as_deref(), Some("browser-access"));
+        assert_eq!(prof.setup_run_code.as_deref(), Some("msr_run"));
+        assert!(reqs.iter().all(|r| r.path() != "/oauth/token"));
+    }
+
+    #[test]
+    fn setup_login_as_another_user_saves_nothing() {
+        let mock = setup_mock(false, "intern@example.com", Some("acc123"));
+
+        let (res, cfg, _) = run_setup_login(mock, "mss_good", browser_profile);
+
+        let err = res.unwrap_err().to_string();
+        assert!(err.contains("intern@example.com"), "{err}");
+        assert!(err.contains("owner@example.com"), "{err}");
+        assert!(err.contains("new prompt"), "{err}");
+        assert!(cfg.profiles.is_empty());
+    }
+
+    #[test]
+    fn setup_login_to_another_account_saves_nothing() {
+        let mock = setup_mock(false, "owner@example.com", Some("other999"));
+
+        let (res, cfg, _) = run_setup_login(mock, "mss_good", browser_profile);
+
+        let err = res.unwrap_err().to_string();
+        assert!(err.contains("\"Acme\""), "{err}");
+        assert!(err.contains("new prompt"), "{err}");
+        assert!(cfg.profiles.is_empty());
+    }
+
+    #[test]
+    fn browser_sign_in_is_refused_when_the_account_cannot_be_confirmed() {
+        let mock = setup_mock(false, "owner@example.com", None);
+
+        let (res, cfg, _) = run_setup_login(mock, "mss_good", browser_profile);
+
+        let err = res.unwrap_err().to_string();
+        assert!(err.contains("could not confirm"), "{err}");
+        assert!(cfg.profiles.is_empty());
+    }
+
+    #[test]
+    fn sign_in_code_is_trusted_when_the_api_returns_no_account_id() {
+        let mock = setup_mock(true, "owner@example.com", None);
+
+        let (res, cfg, _) = run_setup_login(mock, "mss_good", no_browser);
+
+        res.unwrap();
+        assert!(cfg.profiles.contains_key("default"));
+    }
+
+    #[test]
+    fn setup_code_cannot_be_mixed_with_a_method_or_token() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Wrap {
+            #[command(flatten)]
+            cmd: Cmd,
+        }
+        assert!(Wrap::try_parse_from(["x", "login", "--setup-code", "mss_a"]).is_ok());
+        assert!(
+            Wrap::try_parse_from(["x", "login", "--setup-code", "mss_a", "--token", "t"]).is_err()
+        );
+        assert!(
+            Wrap::try_parse_from(["x", "login", "--setup-code", "mss_a", "--method", "token"])
+                .is_err()
+        );
     }
 }

@@ -95,6 +95,16 @@ mailersend auth login --method token
 
 The CLI asks for your MailerSend API token. Create a token in your [MailerSend dashboard](https://www.mailersend.com/) under API Tokens.
 
+### Setup code
+
+The "Copy prompt" card in the MailerSend dashboard gives your coding agent a prompt with a one-time setup code. The agent signs in with it:
+
+```bash
+mailersend auth login --setup-code mss_...
+```
+
+The code works once and expires after 10 minutes. On the machine where you copied the prompt, the CLI signs in without a browser. On another machine it asks you to approve the sign in in the browser. The CLI checks that the sign in is for the user and the account of the code, and saves nothing if it is not. After the sign in it prints the next setup steps. See [Agent setup](#agent-setup).
+
 ### Auth status and logout
 
 Show the authentication status:
@@ -319,6 +329,10 @@ mailersend domain dns yourdomain.com
 
 # Verify domain
 mailersend domain verify yourdomain.com
+
+# Keep checking until the domain is verified (gives up after 5 minutes by default)
+mailersend domain verify yourdomain.com --wait
+mailersend domain verify yourdomain.com --wait --timeout 15m --interval 1m
 
 # Update domain settings
 mailersend domain update-settings yourdomain.com --track-clicks --track-opens=false
@@ -593,6 +607,10 @@ mailersend token create \
 # A token not tied to one domain
 mailersend token create --name "Account Token" --scopes "analytics_read"
 
+# Write the token to an env file instead of printing it (MAILERSEND_API_KEY by default)
+mailersend token create --name "App" --scopes "email_full" --save-to .env
+mailersend token create --name "App" --scopes "email_full" --save-to .env --env-key API_KEY
+
 # Update token name
 mailersend token update <token_id> --name "Renamed Token"
 
@@ -652,8 +670,15 @@ mailersend smtp list --domain yourdomain.com
 # Get SMTP user details
 mailersend smtp get <smtp_user_id> --domain yourdomain.com
 
-# Create an SMTP user
+# Create an SMTP user (the password is returned only once: use --save-to or --json)
 mailersend smtp create --domain yourdomain.com --name "My SMTP User"
+
+# Write host, port, username and password to an env file
+# (MAILERSEND_SMTP_HOST, _PORT, _USERNAME, _PASSWORD by default)
+mailersend smtp create --domain yourdomain.com --name "App" --save-to .env
+
+# Another prefix, here MAIL_HOST, MAIL_PORT, MAIL_USERNAME, MAIL_PASSWORD
+mailersend smtp create --domain yourdomain.com --name "App" --save-to .env --env-prefix MAIL_
 
 # Update an SMTP user
 mailersend smtp update <smtp_user_id> --domain yourdomain.com --name "Updated SMTP"
@@ -871,6 +896,35 @@ mailersend whatsapp inbound get <inbound_message_id>
 mailersend whatsapp recipient list --status active
 mailersend whatsapp recipient get <recipient_id>
 ```
+
+### Agent setup
+
+Commands a coding agent uses when it sets up your account from the dashboard prompt. Sign in first with `mailersend auth login --setup-code <code>`.
+
+```bash
+# Report a setup step to the checklist in the dashboard (status: done by default)
+mailersend setup step credentials_saved
+mailersend setup step domain_verified --status waiting_for_customer --detail "SPF is missing"
+
+# Send a test email to your own address and wait for the delivery
+mailersend setup test-email --domain yourdomain.com
+
+# Send it with the API key saved in an env file, to prove the key works
+mailersend setup test-email --domain yourdomain.com --env-file .env
+
+# Send it through SMTP with the credentials saved in an env file
+mailersend setup test-email --domain yourdomain.com --env-file .env --smtp
+
+# Add the MailerSend MCP server to your coding agent (Claude Code, Cursor or VS Code)
+mailersend setup mcp
+mailersend setup mcp --agent cursor
+```
+
+- `setup step` uses the run code saved at sign in. A report that fails is only a warning and the command still succeeds, so the setup carries on.
+- `setup test-email` always sends to the address of the signed in user. There is no flag for another recipient.
+- `setup mcp` detects the agent from the terminal it runs in and writes `.mcp.json`, `.cursor/mcp.json` or `.vscode/mcp.json` in the current folder. Other servers in the file stay as they are. No credentials are written: the MCP server asks you to log in on first use.
+
+`--save-to` on `token create` and `smtp create` keeps new credentials out of the agent chat: the value goes to the file only, also with `--json` and `--verbose`. An existing variable in the file is replaced and every other line stays as it is. A new file is created readable only by you. The CLI warns when the file is not ignored by git.
 
 ## Domain name resolution
 

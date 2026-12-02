@@ -6,8 +6,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
 pub const OAUTH_CLIENT_ID: &str = "1007";
-pub const OAUTH_AUTHORIZE_URL: &str = "https://app.mailersend.com/oauth/authorize";
-pub const OAUTH_TOKEN_URL: &str = "https://app.mailersend.com/oauth/token";
+pub const DEFAULT_APP_BASE_URL: &str = "https://app.mailersend.com";
 // Every "full" scope from the API token docs, so OAuth logins can use every command.
 pub const OAUTH_SCOPES: &str = "email_full tokens_full webhooks_full templates_full inbounds_full \
      domains_full activity_full analytics_full suppressions_full sms_full \
@@ -25,6 +24,32 @@ pub struct Profile {
     pub oauth_refresh_token: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oauth_expires_at: Option<String>,
+    /// Identifies the agent setup run when reporting checklist steps. Useless
+    /// without the OAuth token it was issued with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup_run_code: Option<String>,
+}
+
+/// The app host, for OAuth and the setup code claim. `MAILERSEND_APP_BASE_URL`
+/// points it at another environment, like `MAILERSEND_API_BASE_URL` does for the API.
+pub fn app_base_url() -> String {
+    std::env::var("MAILERSEND_APP_BASE_URL")
+        .ok()
+        .map(|s| s.trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| DEFAULT_APP_BASE_URL.to_string())
+}
+
+pub fn oauth_authorize_url() -> String {
+    format!("{}/oauth/authorize", app_base_url())
+}
+
+pub fn oauth_token_url() -> String {
+    format!("{}/oauth/token", app_base_url())
+}
+
+pub fn setup_claim_url() -> String {
+    format!("{}/agent-setup/claim", app_base_url())
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -114,6 +139,13 @@ fn resolve_profile(cfg: &Config, profile_override: Option<&str>) -> Result<(Stri
     }
 }
 
+/// The setup run code saved at sign in, for the selected or active profile.
+pub fn setup_run_code(profile_override: Option<&str>) -> Option<String> {
+    let cfg = load().ok()?;
+    let (_, prof) = resolve_profile(&cfg, profile_override).ok()?;
+    prof.setup_run_code.filter(|c| !c.is_empty())
+}
+
 /// Token resolution: env var MAILERSEND_API_TOKEN > profile override > active
 /// profile. OAuth tokens close to expiry are refreshed and persisted.
 pub fn get_token(profile_override: Option<&str>) -> Result<String> {
@@ -140,7 +172,9 @@ pub fn get_token(profile_override: Option<&str>) -> Result<String> {
                 let now = chrono::Utc::now();
                 if now > expires_at.with_timezone(&chrono::Utc) - chrono::Duration::minutes(5) {
                     match refresh_oauth_token(&refresh_token) {
-                        Ok(refreshed) => {
+                        Ok(mut refreshed) => {
+                            // The refresh response knows nothing about the setup run.
+                            refreshed.setup_run_code = prof.setup_run_code.clone();
                             let token = refreshed.oauth_token.clone().unwrap_or_default();
                             cfg.profiles.insert(name, refreshed);
                             let _ = save(&cfg);
@@ -168,7 +202,7 @@ pub fn refresh_oauth_token(refresh_token: &str) -> Result<Profile> {
         .timeout(Duration::from_secs(30))
         .build();
     let resp = agent
-        .post(OAUTH_TOKEN_URL)
+        .post(&oauth_token_url())
         .send_form(&[
             ("grant_type", "refresh_token"),
             ("client_id", OAUTH_CLIENT_ID),
@@ -203,6 +237,100 @@ pub fn refresh_oauth_token(refresh_token: &str) -> Result<Profile> {
         oauth_expires_at: Some(expires_at),
         ..Profile::default()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil::{with_config_dir, Mock};
+    use serde_json::json;
+
+    #[test]
+    fn app_urls_follow_the_base_url_override() {
+        with_config_dir(|| {
+            assert_eq!(oauth_token_url(), "https://app.mailersend.com/oauth/token");
+
+            std::env::set_var("MAILERSEND_APP_BASE_URL", "https://branch.example.test/");
+            let urls = (oauth_authorize_url(), oauth_token_url(), setup_claim_url());
+            std::env::remove_var("MAILERSEND_APP_BASE_URL");
+
+            assert_eq!(urls.0, "https://branch.example.test/oauth/authorize");
+            assert_eq!(urls.1, "https://branch.example.test/oauth/token");
+            assert_eq!(urls.2, "https://branch.example.test/agent-setup/claim");
+        });
+    }
+
+    #[test]
+    fn setup_run_code_comes_from_the_selected_or_active_profile() {
+        let (active, picked, missing) = with_config_dir(|| {
+            let mut cfg = Config {
+                active_profile: "work".into(),
+                ..Config::default()
+            };
+            for (name, code) in [
+                ("work", Some("msr_work")),
+                ("side", Some("msr_side")),
+                ("old", None),
+            ] {
+                cfg.profiles.insert(
+                    name.into(),
+                    Profile {
+                        setup_run_code: code.map(str::to_string),
+                        ..Profile::default()
+                    },
+                );
+            }
+            save(&cfg).unwrap();
+            (
+                setup_run_code(None),
+                setup_run_code(Some("side")),
+                (setup_run_code(Some("old")), setup_run_code(Some("nope"))),
+            )
+        });
+
+        assert_eq!(active.as_deref(), Some("msr_work"));
+        assert_eq!(picked.as_deref(), Some("msr_side"));
+        assert_eq!(missing, (None, None));
+    }
+
+    #[test]
+    fn refreshing_the_token_keeps_the_setup_run_code() {
+        let mock = Mock::fixed(json!({
+            "access_token": "new-access", "refresh_token": "new-refresh", "expires_in": 3600
+        }));
+        let base = mock.base.clone();
+
+        let (token, saved) = with_config_dir(|| {
+            let mut cfg = Config {
+                active_profile: "default".into(),
+                ..Config::default()
+            };
+            cfg.profiles.insert(
+                "default".into(),
+                Profile {
+                    oauth_token: Some("old-access".into()),
+                    oauth_refresh_token: Some("old-refresh".into()),
+                    oauth_expires_at: Some("2020-01-01T00:00:00Z".into()),
+                    setup_run_code: Some("msr_run".into()),
+                    ..Profile::default()
+                },
+            );
+            save(&cfg).unwrap();
+
+            std::env::remove_var("MAILERSEND_API_TOKEN");
+            std::env::set_var("MAILERSEND_APP_BASE_URL", &base);
+            let token = get_token(None);
+            std::env::remove_var("MAILERSEND_APP_BASE_URL");
+            (token, load().unwrap())
+        });
+
+        assert_eq!(token.unwrap(), "new-access");
+        let reqs = mock.finish();
+        assert_eq!(reqs[0].path(), "/oauth/token");
+        let prof = &saved.profiles["default"];
+        assert_eq!(prof.oauth_refresh_token.as_deref(), Some("new-refresh"));
+        assert_eq!(prof.setup_run_code.as_deref(), Some("msr_run"));
+    }
 }
 
 #[cfg(test)]

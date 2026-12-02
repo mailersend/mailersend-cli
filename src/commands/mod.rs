@@ -14,6 +14,7 @@ pub mod message;
 pub mod profile;
 pub mod quota;
 pub mod recipient;
+pub mod setup;
 pub mod sms;
 pub mod smtp;
 pub mod suppression;

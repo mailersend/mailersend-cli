@@ -86,6 +86,8 @@ pub struct Mock {
     rx: mpsc::Receiver<Captured>,
     handle: JoinHandle<()>,
     pub client: Client,
+    /// `http://127.0.0.1:<port>`, for code that builds its own URLs.
+    pub base: String,
 }
 
 impl Mock {
@@ -140,6 +142,7 @@ impl Mock {
             rx,
             handle,
             client,
+            base,
         }
     }
 

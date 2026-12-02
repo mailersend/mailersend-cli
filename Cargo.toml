@@ -16,6 +16,8 @@ clap = { version = "4", features = ["derive"] }
 clap_complete = { version = "4", features = ["unstable-dynamic"] }
 crossterm = "0.28"
 inquire = "0.7"
+# rustls like ureq, so the binaries need no OpenSSL
+lettre = { version = "0.11", default-features = false, features = ["smtp-transport", "builder", "rustls", "ring", "webpki-roots"] }
 libc = "0.2"
 rand = "0.8"
 ratatui = "0.29"

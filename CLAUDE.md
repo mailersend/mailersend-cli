@@ -31,12 +31,14 @@ src/
   cli.rs                    # clap root: global flags, Ctx, subcommand dispatch, version
   config.rs                 # YAML config + multi-profile management + OAuth refresh
   api.rs                    # HTTP client: retry, rate-limit, verbose logging, pagination
+  envfile.rs                # read/write KEY=value in a dotenv file (--save-to, --env-file)
   output.rs                 # table/JSON/plain formatters, NO_COLOR support
   prompt.rs                 # interactive prompts (inquire)
   util.rs                   # JSON field extraction (jstr/jint/jpath), domain resolution
   commands/                 # one module per command group (~20 groups)
     email.rs, domain.rs ... # canonical pattern: Cmd (clap::Args) + Sub enum + run(ctx, cmd)
     sms.rs                  # nested SMS groups (messages, numbers, recipients, webhooks)
+    setup.rs                # agent setup: step report, test email (API or SMTP), MCP install
   tui/                      # ratatui dashboard
     mod.rs                  # entry: run(ctx), terminal lifecycle + panic hook
     app.rs                  # main app state and event loop
@@ -50,6 +52,7 @@ src/
 
 - `clap` — CLI framework (derive)
 - `ureq` — blocking HTTP client
+- `lettre` — SMTP client for `setup test-email --smtp` (rustls, no default features)
 - `ratatui` + `crossterm` — TUI framework
 - `inquire` — interactive prompts
 - `serde` / `serde_json` / `serde_yaml` — config and API payloads
@@ -60,6 +63,8 @@ src/
 - `api::Client` handles retry (3 max, exponential backoff), rate-limit handling (429 + Retry-After), verbose request logging, and `MAILERSEND_API_BASE_URL` override. All endpoints go through it — there is no SDK; responses are `serde_json::Value` and display fields are extracted with `util::jstr`/`jint`/`jpath`.
 - `client.request_full` returns an `ApiResponse` with the HTTP status and headers — use it when a command reads a response header (e.g. `email send` reads `x-message-id`) or the status code.
 - Config stored at `~/.config/mailersend/config.yaml` with multi-profile support. Token resolution: env var `MAILERSEND_API_TOKEN` > `--profile` flag > active profile. OAuth tokens auto-refresh 5 minutes before expiry.
+- Agent setup: `auth login --setup-code` claims the code at `{app}/agent-setup/claim` and exchanges the sign-in code at `/oauth/token`. The app host comes from `config::app_base_url()` (`MAILERSEND_APP_BASE_URL` override, for branch envs). The profile is saved only after the user and account are confirmed against the claim. The run code lives in the profile (`setup_run_code`) and `setup step` reads it from there.
+- Credentials never reach the output with `--save-to`: the secret is removed from the response before anything prints it, and `Client::without_body_log()` keeps it out of `--verbose`. Use both for any new command that returns a secret.
 - Pagination: `api::fetch_all_paged` (`?page=N&limit=M`, follows `links.next`) is the only pagination scheme in the MailerSend API.
 - Domain resolution: `util::resolve_domain_id`/`resolve_domain_name` accept a domain name or a raw domain ID; every `--domain` flag goes through them.
 - There is no global `--yes` flag: destructive commands confirm interactively via `prompt::confirm`.

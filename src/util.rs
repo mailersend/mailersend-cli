@@ -37,6 +37,29 @@ pub fn default_date_range(date_from: &str, date_to: &str) -> Result<(i64, i64)> 
     Ok((from, to))
 }
 
+/// Parses a wait time like `30s`, `5m` or `1h`. A bare number is seconds.
+pub fn parse_duration(value: &str) -> Result<std::time::Duration, String> {
+    let (digits, unit) = match value.char_indices().find(|(_, c)| !c.is_ascii_digit()) {
+        Some((i, _)) => value.split_at(i),
+        None => (value, "s"),
+    };
+    let per_unit = match unit {
+        "s" => Some(1),
+        "m" => Some(60),
+        "h" => Some(3600),
+        _ => None,
+    };
+    digits
+        .parse::<u64>()
+        .ok()
+        .zip(per_unit)
+        .and_then(|(n, per)| n.checked_mul(per))
+        .map(std::time::Duration::from_secs)
+        .ok_or_else(|| {
+            format!("invalid duration {value:?}: use a number with s, m or h, like 30s or 5m")
+        })
+}
+
 /// Resolves a domain ID or hostname to a domain ID. Values that contain a
 /// dot are treated as hostnames and looked up via the domains list.
 pub fn resolve_domain_id(client: &Client, id_or_name: &str) -> Result<String> {
@@ -85,4 +108,27 @@ pub fn jpath(v: &Value, path: &str) -> String {
 /// Extracts an integer field (0 when absent).
 pub fn jint(v: &Value, key: &str) -> i64 {
     v.get(key).and_then(Value::as_i64).unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration as StdDuration;
+
+    #[test]
+    fn parse_duration_takes_seconds_minutes_and_hours() {
+        assert_eq!(parse_duration("30s"), Ok(StdDuration::from_secs(30)));
+        assert_eq!(parse_duration("5m"), Ok(StdDuration::from_secs(300)));
+        assert_eq!(parse_duration("1h"), Ok(StdDuration::from_secs(3600)));
+        assert_eq!(parse_duration("90"), Ok(StdDuration::from_secs(90)));
+        assert_eq!(parse_duration("0"), Ok(StdDuration::ZERO));
+    }
+
+    #[test]
+    fn parse_duration_rejects_anything_else() {
+        for bad in ["", "m", "5 m", "-5s", "5d", "1.5m", "abc"] {
+            let err = parse_duration(bad).unwrap_err();
+            assert!(err.contains("30s"), "{bad}: {err}");
+        }
+    }
 }
