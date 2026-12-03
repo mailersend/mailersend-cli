@@ -30,19 +30,29 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
 
-  # The release ships this build for Alpine and for glibc older than 2.35.
+  # The release ships these builds for Alpine and for glibc older than 2.35.
+  # Same runners as dist uses in release.yml, so a broken build shows up here
+  # and not as a release with no downloads.
   linux-static:
-    name: Static Linux build
-    runs-on: ubuntu-latest
+    name: Static Linux build (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            runner: ubuntu-22.04
+          - target: aarch64-unknown-linux-musl
+            runner: ubuntu-22.04-arm
+    runs-on: ${{ matrix.runner }}
     env:
-      BIN_DIR: target/x86_64-unknown-linux-musl/debug
+      BIN_DIR: target/${{ matrix.target }}/debug
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: x86_64-unknown-linux-musl
+          targets: ${{ matrix.target }}
       - run: sudo apt-get update && sudo apt-get install -y musl-tools
-      - run: cargo build --target x86_64-unknown-linux-musl
+      - run: cargo build --target ${{ matrix.target }}
       - name: The binary links nothing dynamically
         run: |
           file "$BIN_DIR/mailersend"
