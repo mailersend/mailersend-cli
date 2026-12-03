@@ -84,6 +84,20 @@ enum Sub {
         #[arg(long, default_value = "30s", value_parser = parse_interval)]
         interval: std::time::Duration,
     },
+    /// Get a link that adds the domain's DNS records at its DNS provider
+    #[command(
+        arg_required_else_help = true,
+        long_about = "Get a link that adds the domain's DNS records at its DNS provider. \
+Open it in a browser and sign in to the provider to add the records. Running it again \
+before the setup finishes returns the same link, and after a failed setup a new one. \
+There is no link when the domain is already verified, when the setup is finished (run \
+`domain verify` then), or when the DNS provider does not support automatic setup (add \
+the records shown by `domain dns` by hand then)."
+    )]
+    DnsSetupLink {
+        /// domain ID or name
+        domain_id_or_name: String,
+    },
     /// List recipients a domain has sent to
     #[command(arg_required_else_help = true)]
     Recipients {
@@ -144,6 +158,7 @@ pub fn run(ctx: &Ctx, cmd: Cmd) -> Result<()> {
             &domain_id_or_name,
             wait.then_some((interval, timeout)),
         ),
+        Sub::DnsSetupLink { domain_id_or_name } => dns_setup_link(ctx, &client, &domain_id_or_name),
         Sub::Recipients {
             domain_id_or_name,
             limit,
@@ -422,6 +437,30 @@ fn verify(
 
     output::table(&["RECORD", "STATUS"], &rows);
     Ok(())
+}
+
+fn dns_setup_link(ctx: &Ctx, client: &Client, id_or_name: &str) -> Result<()> {
+    let domain_id = resolve_domain_id(client, id_or_name)?;
+    let body = client.post(&format!("/domains/{domain_id}/dns-setup-link"), &json!({}))?;
+
+    if ctx.json {
+        return output::json(&body);
+    }
+
+    for line in dns_setup_link_lines(&body) {
+        println!("{line}");
+    }
+    Ok(())
+}
+
+// The link goes on a line of its own so a script or an agent can take it as is.
+// No link means the domain is already verified, the setup is finished, or the
+// provider is not supported, and the message says which.
+fn dns_setup_link_lines(body: &Value) -> Vec<String> {
+    [jpath(body, "data.link"), jstr(body, "message")]
+        .into_iter()
+        .filter(|line| !line.is_empty())
+        .collect()
 }
 
 /// A wait between two checks: a duration of at least one second.
@@ -729,6 +768,104 @@ mod tests {
             })
         );
         assert_eq!(Settings::default().body(), json!({}));
+    }
+
+    fn dns_setup_link_response(link: Value, message: &str) -> Value {
+        json!({
+            "data": {"link": link, "supported": true, "setup_status": "not_started"},
+            "message": message
+        })
+    }
+
+    #[test]
+    fn dns_setup_link_resolves_the_name_and_posts_an_empty_body() {
+        let mock = crate::testutil::Mock::start(|path| {
+            if path == "/domains" {
+                json!({"data": [{"id": "dom-1", "name": "example.com"}], "links": {"next": null}})
+            } else {
+                dns_setup_link_response(
+                    json!("https://app.goentri.com/share/abc"),
+                    "Open the link to finish the DNS setup.",
+                )
+            }
+        });
+
+        dns_setup_link(&test_ctx(false), &mock.client, "example.com").expect("dns-setup-link");
+
+        let reqs = mock.finish();
+        let req = reqs.last().unwrap();
+        assert_eq!(req.method, "POST");
+        assert_eq!(req.path(), "/domains/dom-1/dns-setup-link");
+        assert_eq!(req.json(), json!({}));
+    }
+
+    #[test]
+    fn dns_setup_link_prints_the_link_on_its_own_line_then_the_message() {
+        let body = dns_setup_link_response(
+            json!("https://app.goentri.com/share/abc"),
+            "Open the link to finish the DNS setup.",
+        );
+
+        assert_eq!(
+            dns_setup_link_lines(&body),
+            vec![
+                "https://app.goentri.com/share/abc",
+                "Open the link to finish the DNS setup.",
+            ]
+        );
+    }
+
+    #[test]
+    fn dns_setup_link_without_a_link_prints_only_the_message() {
+        let (client, server) = mock(dns_setup_link_response(
+            Value::Null,
+            "The domain is already verified.",
+        ));
+
+        dns_setup_link(&test_ctx(false), &client, "domain-id-1").expect("no link is not an error");
+        server.join().expect("server thread");
+
+        for message in [
+            "The domain is already verified.",
+            "The DNS setup is finished. Check the domain verification status.",
+            "The domain's DNS provider does not support automatic setup. Add the DNS records manually.",
+        ] {
+            let body = dns_setup_link_response(Value::Null, message);
+            assert_eq!(dns_setup_link_lines(&body), vec![message]);
+        }
+    }
+
+    #[test]
+    fn dns_setup_link_json_output_succeeds() {
+        let (client, server) = mock(dns_setup_link_response(
+            json!("https://app.goentri.com/share/abc"),
+            "Open the link to finish the DNS setup.",
+        ));
+
+        dns_setup_link(&test_ctx(true), &client, "domain-id-1").expect("dns-setup-link --json");
+
+        let cap = server.join().expect("server thread");
+        assert_eq!(cap.method, "POST");
+        assert_eq!(cap.url, "/domains/domain-id-1/dns-setup-link");
+    }
+
+    #[test]
+    fn dns_setup_link_unavailable_is_an_error_and_not_retried() {
+        let mock = crate::testutil::Mock::scripted(|_| {
+            crate::testutil::Reply::status(
+                503,
+                json!({"message": "Automatic DNS setup is unavailable right now. Add the DNS records manually."}),
+            )
+        });
+
+        let err = dns_setup_link(&test_ctx(false), &mock.client, "domain-id-1")
+            .expect_err("503 is an error");
+
+        assert_eq!(mock.finish().len(), 1);
+        assert!(
+            err.to_string().contains("unavailable right now"),
+            "the API message reaches the user: {err}"
+        );
     }
 
     fn verify_mock(verified_after: usize) -> crate::testutil::Mock {
