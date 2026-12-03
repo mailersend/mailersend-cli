@@ -89,9 +89,10 @@ enum Sub {
         arg_required_else_help = true,
         long_about = "Get a link that adds the domain's DNS records at its DNS provider. \
 Open it in a browser and sign in to the provider to add the records. Running it again \
-before the setup finishes returns the same link. There is no link when the domain is \
-already verified or its DNS provider is not supported; add the records shown by \
-`domain dns` by hand then."
+before the setup finishes returns the same link, and after a failed setup a new one. \
+There is no link when the domain is already verified, when the setup is finished (run \
+`domain verify` then), or when the DNS provider does not support automatic setup (add \
+the records shown by `domain dns` by hand then)."
     )]
     DnsSetupLink {
         /// domain ID or name
@@ -453,8 +454,8 @@ fn dns_setup_link(ctx: &Ctx, client: &Client, id_or_name: &str) -> Result<()> {
 }
 
 // The link goes on a line of its own so a script or an agent can take it as is.
-// No link means the domain is already verified or its provider is not supported,
-// and the message says which.
+// No link means the domain is already verified, the setup is finished, or the
+// provider is not supported, and the message says which.
 fn dns_setup_link_lines(body: &Value) -> Vec<String> {
     [jpath(body, "data.link"), jstr(body, "message")]
         .into_iter()
@@ -784,7 +785,7 @@ mod tests {
             } else {
                 dns_setup_link_response(
                     json!("https://app.goentri.com/share/abc"),
-                    "Open the link to add the DNS records.",
+                    "Open the link to finish the DNS setup.",
                 )
             }
         });
@@ -802,14 +803,14 @@ mod tests {
     fn dns_setup_link_prints_the_link_on_its_own_line_then_the_message() {
         let body = dns_setup_link_response(
             json!("https://app.goentri.com/share/abc"),
-            "Open the link to add the DNS records.",
+            "Open the link to finish the DNS setup.",
         );
 
         assert_eq!(
             dns_setup_link_lines(&body),
             vec![
                 "https://app.goentri.com/share/abc",
-                "Open the link to add the DNS records.",
+                "Open the link to finish the DNS setup.",
             ]
         );
     }
@@ -824,18 +825,21 @@ mod tests {
         dns_setup_link(&test_ctx(false), &client, "domain-id-1").expect("no link is not an error");
         server.join().expect("server thread");
 
-        let body = dns_setup_link_response(Value::Null, "The domain is already verified.");
-        assert_eq!(
-            dns_setup_link_lines(&body),
-            vec!["The domain is already verified."]
-        );
+        for message in [
+            "The domain is already verified.",
+            "The DNS setup is finished. Check the domain verification status.",
+            "The domain's DNS provider does not support automatic setup. Add the DNS records manually.",
+        ] {
+            let body = dns_setup_link_response(Value::Null, message);
+            assert_eq!(dns_setup_link_lines(&body), vec![message]);
+        }
     }
 
     #[test]
     fn dns_setup_link_json_output_succeeds() {
         let (client, server) = mock(dns_setup_link_response(
             json!("https://app.goentri.com/share/abc"),
-            "Open the link to add the DNS records.",
+            "Open the link to finish the DNS setup.",
         ));
 
         dns_setup_link(&test_ctx(true), &client, "domain-id-1").expect("dns-setup-link --json");

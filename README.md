@@ -354,8 +354,10 @@ mailersend domain add --name yourdomain.com --return-path-subdomain mta --custom
 # Show DNS records
 mailersend domain dns yourdomain.com
 
-# Get a link that adds the DNS records at your DNS provider (no link when the
-# domain is verified or the provider is not supported)
+# Get a link that adds the DNS records at your DNS provider. The same link until
+# the setup finishes, a new one after a failed setup. No link when the domain is
+# verified, when the setup is finished (run `domain verify`), or when the provider
+# does not support it (add the records from `domain dns` by hand)
 mailersend domain dns-setup-link yourdomain.com
 
 # Verify domain
