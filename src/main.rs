@@ -2,6 +2,8 @@ mod api;
 mod cli;
 mod commands;
 mod config;
+mod envfile;
+mod http;
 mod output;
 mod prompt;
 #[cfg(test)]

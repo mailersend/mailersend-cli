@@ -7,8 +7,12 @@ on:
 
 jobs:
   test:
-    name: Test
-    runs-on: ubuntu-latest
+    name: Test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
@@ -25,3 +29,43 @@ jobs:
           components: rustfmt, clippy
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
+
+  # The release ships these builds for Alpine and for glibc older than 2.35.
+  # Same runners as dist uses in release.yml, so a broken build shows up here
+  # and not as a release with no downloads.
+  linux-static:
+    name: Static Linux build (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            runner: ubuntu-22.04
+          - target: aarch64-unknown-linux-musl
+            runner: ubuntu-22.04-arm
+    runs-on: ${{ matrix.runner }}
+    env:
+      BIN_DIR: target/${{ matrix.target }}/debug
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - run: cargo build --target ${{ matrix.target }}
+      - name: The binary links nothing dynamically
+        run: |
+          file "$BIN_DIR/mailersend"
+          file "$BIN_DIR/mailersend" | grep -Eq 'statically linked|static-pie linked'
+      - name: It runs on old and musl distributions
+        run: |
+          for image in ubuntu:20.04 amazonlinux:2 alpine:3; do
+            echo "== $image"
+            docker run --rm -v "$PWD/$BIN_DIR:/cli:ro" "$image" /cli/mailersend version
+            # A made-up token gets a 401 from the API, which proves the TLS
+            # handshake works with the certificates in that image.
+            out=$(docker run --rm -e NO_COLOR=1 -e MAILERSEND_API_TOKEN=invalid \
+              -v "$PWD/$BIN_DIR:/cli:ro" "$image" /cli/mailersend quota 2>&1 || true)
+            echo "$out"
+            grep -q "API error 401" <<<"$out"
+          done

@@ -365,7 +365,6 @@ fn delete(ctx: &Ctx, template_id: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::ENV_LOCK;
     use std::sync::{mpsc, Arc};
 
     struct Mock {
@@ -437,11 +436,7 @@ mod tests {
     }
 
     fn client_for(base: &str) -> Client {
-        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        std::env::set_var("MAILERSEND_API_BASE_URL", base);
-        let client = Client::new("test-token".into(), false);
-        std::env::remove_var("MAILERSEND_API_BASE_URL");
-        client
+        crate::testutil::local_client(base)
     }
 
     #[test]

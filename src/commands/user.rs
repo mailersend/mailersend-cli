@@ -446,11 +446,7 @@ mod tests {
     }
 
     fn client_for(base: &str) -> Client {
-        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        std::env::set_var("MAILERSEND_API_BASE_URL", base);
-        let client = Client::new("test-token".into(), false);
-        std::env::remove_var("MAILERSEND_API_BASE_URL");
-        client
+        crate::testutil::local_client(base)
     }
 
     #[test]
@@ -565,6 +561,7 @@ mod tests {
     fn invite_resend_posts_resend_endpoint() {
         let (mock, base) = Mock::start();
         let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _no_proxy = crate::testutil::NoProxyEnv::new();
         std::env::set_var("MAILERSEND_API_BASE_URL", &base);
         std::env::set_var("MAILERSEND_API_TOKEN", "test-token");
         let ctx = Ctx {
@@ -588,6 +585,7 @@ mod tests {
     fn invite_cancel_deletes_invite() {
         let (mock, base) = Mock::start();
         let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _no_proxy = crate::testutil::NoProxyEnv::new();
         std::env::set_var("MAILERSEND_API_BASE_URL", &base);
         std::env::set_var("MAILERSEND_API_TOKEN", "test-token");
         let ctx = Ctx {

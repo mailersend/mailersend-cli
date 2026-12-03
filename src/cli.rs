@@ -95,6 +95,8 @@ enum Command {
     User(commands::user::Cmd),
     /// Manage SMTP users
     Smtp(commands::smtp::Cmd),
+    /// Agent setup: report steps, send a test email, install the MCP
+    Setup(commands::setup::Cmd),
     /// View API quota
     Quota(commands::quota::Cmd),
     /// Show plan, usage and limits
@@ -158,6 +160,7 @@ pub fn run() -> i32 {
         Command::Token(cmd) => commands::token::run(&ctx, cmd),
         Command::User(cmd) => commands::user::run(&ctx, cmd),
         Command::Smtp(cmd) => commands::smtp::run(&ctx, cmd),
+        Command::Setup(cmd) => commands::setup::run(&ctx, cmd),
         Command::Quota(cmd) => commands::quota::run(&ctx, cmd),
         Command::Account(cmd) => commands::account::run(&ctx, cmd),
         Command::Dmarc(cmd) => commands::dmarc::run(&ctx, cmd),

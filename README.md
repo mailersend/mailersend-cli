@@ -24,6 +24,8 @@ Windows (PowerShell):
 powershell -ExecutionPolicy Bypass -c "irm https://github.com/mailersend/mailersend-cli/releases/latest/download/mailersend-installer.ps1 | iex"
 ```
 
+The Linux build is static, so it runs on any distribution: Alpine, and older ones like Ubuntu 20.04, Debian 11, RHEL 8 and Amazon Linux 2. The installer picks it when the system glibc is older than 2.35 or the system uses musl.
+
 ### GitHub Releases
 
 Download binaries for Linux, macOS, and Windows from the [releases page](https://github.com/mailersend/mailersend-cli/releases).
@@ -85,6 +87,16 @@ mailersend auth login
 
 The command opens the browser and authorizes the CLI with your MailerSend account. You do not create or paste tokens - the CLI does this for you. The CLI refreshes OAuth tokens automatically when they expire.
 
+### Machine without a browser
+
+On a server, in a container or over SSH, sign in with a code instead:
+
+```bash
+mailersend auth login --method device
+```
+
+The CLI prints a link and a short code, and waits. Open the link in a browser on any machine, check that the code matches and approve the sign in. The link expires after 10 minutes.
+
 ### API Token
 
 You can also authenticate with an API token:
@@ -94,6 +106,16 @@ mailersend auth login --method token
 ```
 
 The CLI asks for your MailerSend API token. Create a token in your [MailerSend dashboard](https://www.mailersend.com/) under API Tokens.
+
+### Setup code
+
+The "Copy prompt" card in the MailerSend dashboard gives your coding agent a prompt with a one-time setup code. The agent signs in with it:
+
+```bash
+mailersend auth login --setup-code mss_...
+```
+
+The code works once and expires after 10 minutes. On the machine where you copied the prompt, the CLI signs in without a browser. On another machine it prints a link and a code like `--method device`, and waits until you approve the sign in in the browser. The approval page offers only the account of the code. The CLI checks that the sign in is for the user and the account of the code, and saves nothing if it is not. After the sign in it prints the next setup steps. See [Agent setup](#agent-setup).
 
 ### Auth status and logout
 
@@ -135,6 +157,21 @@ export MAILERSEND_API_TOKEN="mlsn.your_token_here"
 ```
 
 Token resolution order: `MAILERSEND_API_TOKEN` env var > `--profile` flag > active profile > the first profile by name when no profile is active. Inside a profile, an API token is used before an OAuth token.
+
+### Config file
+
+Profiles are stored in `~/.config/mailersend/config.yaml`, or in `$XDG_CONFIG_HOME/mailersend/config.yaml` when `XDG_CONFIG_HOME` is set. On Windows the file is in `.config\mailersend` in your user folder, the same file for PowerShell, cmd and Git Bash.
+
+## Proxy and certificates
+
+The CLI sends requests through the proxy in `https_proxy`, `http_proxy` or `all_proxy` (upper case works too). Only `http://` proxies are supported. A user name and password in the proxy URL are sent to the proxy. Hosts in `no_proxy` are reached directly: a host, a domain like `.example.com`, or `*` for every host.
+
+```bash
+export https_proxy=http://proxy.example.com:3128
+export no_proxy=localhost,.internal.example.com
+```
+
+The CLI trusts its bundled certificates and the system ones: the Windows certificate store, the macOS keychain, or the CA bundle on Linux. A proxy that inspects TLS works when its CA is in the system store. `SSL_CERT_FILE` and `SSL_CERT_DIR` replace the system certificates with the ones in that file or folder; the bundled ones stay.
 
 ## Global flags
 
@@ -319,6 +356,10 @@ mailersend domain dns yourdomain.com
 
 # Verify domain
 mailersend domain verify yourdomain.com
+
+# Keep checking until the domain is verified (gives up after 5 minutes by default)
+mailersend domain verify yourdomain.com --wait
+mailersend domain verify yourdomain.com --wait --timeout 15m --interval 1m
 
 # Update domain settings
 mailersend domain update-settings yourdomain.com --track-clicks --track-opens=false
@@ -593,6 +634,10 @@ mailersend token create \
 # A token not tied to one domain
 mailersend token create --name "Account Token" --scopes "analytics_read"
 
+# Write the token to an env file instead of printing it (MAILERSEND_API_KEY by default)
+mailersend token create --name "App" --scopes "email_full" --save-to .env
+mailersend token create --name "App" --scopes "email_full" --save-to .env --env-key API_KEY
+
 # Update token name
 mailersend token update <token_id> --name "Renamed Token"
 
@@ -652,8 +697,15 @@ mailersend smtp list --domain yourdomain.com
 # Get SMTP user details
 mailersend smtp get <smtp_user_id> --domain yourdomain.com
 
-# Create an SMTP user
+# Create an SMTP user (the password is returned only once: use --save-to or --json)
 mailersend smtp create --domain yourdomain.com --name "My SMTP User"
+
+# Write host, port, username and password to an env file
+# (MAILERSEND_SMTP_HOST, _PORT, _USERNAME, _PASSWORD by default)
+mailersend smtp create --domain yourdomain.com --name "App" --save-to .env
+
+# Another prefix, here MAIL_HOST, MAIL_PORT, MAIL_USERNAME, MAIL_PASSWORD
+mailersend smtp create --domain yourdomain.com --name "App" --save-to .env --env-prefix MAIL_
 
 # Update an SMTP user
 mailersend smtp update <smtp_user_id> --domain yourdomain.com --name "Updated SMTP"
@@ -674,7 +726,24 @@ mailersend quota
 ```bash
 # Plan, email usage, rate limits, resource limits and add-ons
 mailersend account
+
+# Approval status: can the approval form be sent, what is missing first,
+# the allowed answers and the answers saved before
+mailersend account approval
+
+# Send the approval form (only the given answers are sent)
+mailersend account approval submit \
+  --website https://example.com \
+  --about-company "We sell handmade furniture online and ship across Europe." \
+  --types transactional,marketing \
+  --use-case "Order confirmations, shipping updates and a monthly newsletter" \
+  --marketing-sources Website \
+  --marketing-opt-in-urls https://example.com/newsletter \
+  --double-opt-in yes \
+  --double-opt-in-consent "Sign-ups confirm by clicking a link in an email"
 ```
+
+Email examples can be added to the form in the app only.
 
 ### Email Verification
 
@@ -871,6 +940,40 @@ mailersend whatsapp inbound get <inbound_message_id>
 mailersend whatsapp recipient list --status active
 mailersend whatsapp recipient get <recipient_id>
 ```
+
+### Agent setup
+
+Commands a coding agent uses when it sets up your account from the dashboard prompt. Sign in first with `mailersend auth login --setup-code <code>`.
+
+```bash
+# Report a setup step to the checklist in the dashboard (status: done by default)
+mailersend setup step credentials_saved
+mailersend setup step domain_verified --status waiting_for_customer --detail "SPF is missing"
+
+# Send a test email to your own address and wait for the delivery
+mailersend setup test-email --domain yourdomain.com
+
+# Send it with the API key saved in an env file, to prove the key works
+mailersend setup test-email --domain yourdomain.com --env-file .env
+
+# Send it through SMTP with the credentials saved in an env file
+mailersend setup test-email --domain yourdomain.com --env-file .env --smtp
+
+# Print the link to choose a plan, preselected (the quota is rounded up to a plan step)
+mailersend setup plan --plan starter --quota 50000
+mailersend setup plan --plan professional --quota 250000 --interval year
+
+# Add the MailerSend MCP server to your coding agent (Claude Code, Cursor or VS Code)
+mailersend setup mcp
+mailersend setup mcp --agent cursor
+```
+
+- `setup step` uses the run code saved at sign in. A report that fails is only a warning and the command still succeeds, so the setup carries on.
+- `setup test-email` always sends to the address of the signed in user. There is no flag for another recipient.
+- `setup plan` only prints a link. Nothing is bought until the customer confirms on the billing page. The plan is `hobby`, `starter` or `professional`, the interval `month` or `year`.
+- `setup mcp` detects the agent from the terminal it runs in and writes `.mcp.json`, `.cursor/mcp.json` or `.vscode/mcp.json` in the current folder. Other servers in the file stay as they are. No credentials are written: the MCP server asks you to log in on first use.
+
+`--save-to` on `token create` and `smtp create` keeps new credentials out of the agent chat: the value goes to the file only, also with `--json` and `--verbose`. An existing variable in the file is replaced and every other line stays as it is. A new file is created readable only by you. The CLI warns when the file is not ignored by git.
 
 ## Domain name resolution
 

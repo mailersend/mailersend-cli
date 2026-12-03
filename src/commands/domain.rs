@@ -6,7 +6,7 @@ use crate::api::{self, Client};
 use crate::cli::Ctx;
 use crate::output;
 use crate::prompt;
-use crate::util::{jpath, jstr, resolve_domain_id};
+use crate::util::{jpath, jstr, parse_duration, resolve_domain_id};
 
 #[derive(Args)]
 #[command(
@@ -74,6 +74,15 @@ enum Sub {
     Verify {
         /// domain ID or name
         domain_id_or_name: String,
+        /// keep checking until the domain is verified or the timeout passes
+        #[arg(long)]
+        wait: bool,
+        /// how long --wait keeps checking, like 90s, 5m or 1h
+        #[arg(long, default_value = "5m", value_parser = parse_duration)]
+        timeout: std::time::Duration,
+        /// time between two checks with --wait
+        #[arg(long, default_value = "30s", value_parser = parse_interval)]
+        interval: std::time::Duration,
     },
     /// List recipients a domain has sent to
     #[command(arg_required_else_help = true)]
@@ -124,7 +133,17 @@ pub fn run(ctx: &Ctx, cmd: Cmd) -> Result<()> {
             settings,
         } => update_settings(ctx, &client, &domain_id_or_name, settings),
         Sub::Dns { domain_id_or_name } => dns(ctx, &client, &domain_id_or_name),
-        Sub::Verify { domain_id_or_name } => verify(ctx, &client, &domain_id_or_name),
+        Sub::Verify {
+            domain_id_or_name,
+            wait,
+            timeout,
+            interval,
+        } => verify(
+            ctx,
+            &client,
+            &domain_id_or_name,
+            wait.then_some((interval, timeout)),
+        ),
         Sub::Recipients {
             domain_id_or_name,
             limit,
@@ -372,9 +391,17 @@ fn dns_rows(d: &Value) -> Vec<Vec<String>> {
         .collect()
 }
 
-fn verify(ctx: &Ctx, client: &Client, id_or_name: &str) -> Result<()> {
+fn verify(
+    ctx: &Ctx,
+    client: &Client,
+    id_or_name: &str,
+    wait: Option<(std::time::Duration, std::time::Duration)>,
+) -> Result<()> {
     let domain_id = resolve_domain_id(client, id_or_name)?;
-    let body = client.get(&format!("/domains/{domain_id}/verify"))?;
+    let body = match wait {
+        Some((every, limit)) => wait_verified(client, &domain_id, every, limit)?,
+        None => client.get(&format!("/domains/{domain_id}/verify"))?,
+    };
 
     if ctx.json {
         return output::json(&body);
@@ -395,6 +422,71 @@ fn verify(ctx: &Ctx, client: &Client, id_or_name: &str) -> Result<()> {
 
     output::table(&["RECORD", "STATUS"], &rows);
     Ok(())
+}
+
+/// A wait between two checks: a duration of at least one second.
+fn parse_interval(value: &str) -> Result<std::time::Duration, String> {
+    match parse_duration(value)? {
+        d if d < std::time::Duration::from_secs(1) => {
+            Err("the interval must be at least 1s".to_string())
+        }
+        d => Ok(d),
+    }
+}
+
+/// Runs the DNS check until the domain is verified, for at most `limit`.
+/// Returns the last check. Progress goes to stderr so `--json` stays clean.
+fn wait_verified(
+    client: &Client,
+    domain_id: &str,
+    every: std::time::Duration,
+    limit: std::time::Duration,
+) -> Result<Value> {
+    // The records a domain needs to be verified. MX and tracking are optional.
+    const REQUIRED: [(&str, &str); 3] = [
+        ("DKIM", "dkim"),
+        ("SPF", "spf"),
+        ("Return Path CNAME", "rp_cname"),
+    ];
+    let start = std::time::Instant::now();
+    loop {
+        // The verify call runs the DNS check, the domain says if it was enough.
+        let body = client.get(&format!("/domains/{domain_id}/verify"))?;
+        let domain = client.get(&format!("/domains/{domain_id}"))?;
+        if jbool(&domain["data"], "is_verified") {
+            return Ok(body);
+        }
+
+        let failing: Vec<&str> = REQUIRED
+            .iter()
+            .filter(|(_, key)| !jbool(&body["data"], key))
+            .map(|(label, _)| *label)
+            .collect();
+        let failing = if failing.is_empty() {
+            String::new()
+        } else {
+            format!(" Still failing: {}.", failing.join(", "))
+        };
+        if start.elapsed() >= limit {
+            let name = Some(jpath(&domain, "data.name"))
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| domain_id.to_string());
+            bail!(
+                "{name} is not verified after {}.{failing} DNS changes can take a while to \
+show up, run the command again later.",
+                fmt_wait(limit)
+            );
+        }
+        eprintln!("Waiting for DNS...{failing}");
+        std::thread::sleep(every);
+    }
+}
+
+fn fmt_wait(d: std::time::Duration) -> String {
+    match d.as_secs() {
+        s if s >= 60 && s % 60 == 0 => format!("{} min", s / 60),
+        s => format!("{s} s"),
+    }
 }
 
 fn fetch_domain_recipients(client: &Client, id_or_name: &str, limit: u64) -> Result<Vec<Value>> {
@@ -425,7 +517,6 @@ fn recipients(ctx: &Ctx, client: &Client, id_or_name: &str, limit: u64) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::ENV_LOCK;
     use std::thread::JoinHandle;
 
     struct Captured {
@@ -462,13 +553,7 @@ mod tests {
             req.respond(resp).expect("respond");
             cap
         });
-        let client = {
-            let _guard = ENV_LOCK.lock().unwrap();
-            std::env::set_var("MAILERSEND_API_BASE_URL", &addr);
-            let client = Client::new("test-token".into(), false);
-            std::env::remove_var("MAILERSEND_API_BASE_URL");
-            client
-        };
+        let client = crate::testutil::local_client(&addr);
         (client, handle)
     }
 
@@ -644,5 +729,134 @@ mod tests {
             })
         );
         assert_eq!(Settings::default().body(), json!({}));
+    }
+
+    fn verify_mock(verified_after: usize) -> crate::testutil::Mock {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let checks = std::sync::Arc::new(AtomicUsize::new(0));
+        crate::testutil::Mock::start(move |path| {
+            if path.ends_with("/verify") {
+                let n = checks.fetch_add(1, Ordering::SeqCst) + 1;
+                let ok = n >= verified_after;
+                return json!({
+                    "message": "checked",
+                    "data": {"dkim": ok, "spf": ok, "mx": false, "tracking": false,
+                             "cname": false, "rp_cname": true}
+                });
+            }
+            let ok = checks.load(Ordering::SeqCst) >= verified_after;
+            json!({"data": {"id": "d-1", "name": "example.com", "is_verified": ok}})
+        })
+    }
+
+    #[test]
+    fn wait_verified_checks_until_the_domain_is_verified() {
+        let mock = verify_mock(3);
+
+        let body = wait_verified(
+            &mock.client,
+            "d-1",
+            std::time::Duration::from_millis(1),
+            std::time::Duration::from_secs(60),
+        )
+        .unwrap();
+
+        assert_eq!(body["data"]["dkim"], true);
+        let paths: Vec<String> = mock.finish().iter().map(|r| r.path().to_string()).collect();
+        assert_eq!(
+            paths,
+            [
+                "/domains/d-1/verify",
+                "/domains/d-1",
+                "/domains/d-1/verify",
+                "/domains/d-1",
+                "/domains/d-1/verify",
+                "/domains/d-1"
+            ]
+        );
+    }
+
+    #[test]
+    fn wait_verified_times_out_with_the_records_that_still_fail() {
+        let mock = verify_mock(usize::MAX);
+
+        let err = wait_verified(
+            &mock.client,
+            "d-1",
+            std::time::Duration::from_millis(1),
+            std::time::Duration::ZERO,
+        )
+        .unwrap_err()
+        .to_string();
+
+        assert!(err.contains("example.com is not verified"), "{err}");
+        // Optional records (MX, tracking) are not what blocks the verification.
+        assert!(err.contains("Still failing: DKIM, SPF."), "{err}");
+        assert_eq!(mock.finish().len(), 2, "one round, then give up");
+    }
+
+    #[test]
+    fn verify_takes_wait_with_a_timeout_and_an_interval() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Wrap {
+            #[command(flatten)]
+            cmd: Cmd,
+        }
+        let parsed = Wrap::try_parse_from([
+            "x",
+            "verify",
+            "example.com",
+            "--wait",
+            "--timeout",
+            "2m",
+            "--interval",
+            "10s",
+        ])
+        .unwrap();
+        match parsed.cmd.command {
+            Sub::Verify {
+                wait,
+                timeout,
+                interval,
+                ..
+            } => {
+                assert!(wait);
+                assert_eq!(timeout.as_secs(), 120);
+                assert_eq!(interval.as_secs(), 10);
+            }
+            _ => panic!("not verify"),
+        }
+        assert!(Wrap::try_parse_from(["x", "verify", "example.com", "--timeout", "soon"]).is_err());
+    }
+
+    // Two requests per round with no pause would run into the rate limit.
+    #[test]
+    fn verify_refuses_an_interval_of_zero() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Wrap {
+            #[command(flatten)]
+            cmd: Cmd,
+        }
+        let args = |interval: &'static str| {
+            [
+                "x",
+                "verify",
+                "example.com",
+                "--wait",
+                "--interval",
+                interval,
+            ]
+        };
+
+        for zero in ["0", "0s", "0m"] {
+            let err = Wrap::try_parse_from(args(zero))
+                .err()
+                .expect(zero)
+                .to_string();
+            assert!(err.contains("at least 1s"), "{zero}: {err}");
+        }
+        assert!(Wrap::try_parse_from(args("1s")).is_ok());
     }
 }

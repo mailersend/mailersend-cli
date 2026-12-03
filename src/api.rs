@@ -100,6 +100,8 @@ pub struct Client {
     token: String,
     base_url: String,
     verbose: bool,
+    /// Off for requests whose response carries a credential.
+    log_body: bool,
     user_agent: String,
     /// One "second" of backoff; tests shrink it.
     backoff_unit: Duration,
@@ -204,15 +206,29 @@ impl Client {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| DEFAULT_BASE_URL.to_string());
         Client {
-            agent: ureq::AgentBuilder::new()
-                .timeout(Duration::from_secs(30))
-                .build(),
+            agent: crate::http::agent(&base_url),
             token,
             base_url,
             verbose,
+            log_body: true,
             user_agent: format!("mailersend-cli/{}", crate::cli::VERSION),
             backoff_unit: Duration::from_secs(1),
         }
+    }
+
+    /// Keeps response bodies out of the `--verbose` log. For calls that return
+    /// a token or a password.
+    pub fn without_body_log(mut self) -> Self {
+        self.log_body = false;
+        self
+    }
+
+    /// The `--verbose` line for a response body, if it should be shown.
+    fn body_log(&self, body: &[u8]) -> Option<String> {
+        (self.verbose && !body.is_empty()).then(|| match self.log_body {
+            true => format!("<-- body: {}", String::from_utf8_lossy(body)),
+            false => "<-- body: hidden, it carries a credential".to_string(),
+        })
     }
 
     #[cfg(test)]
@@ -316,8 +332,8 @@ impl Client {
                 .read_to_end(&mut resp_body)
                 .context("failed to read response body")?;
 
-            if self.verbose && !resp_body.is_empty() {
-                eprintln!("<-- body: {}", String::from_utf8_lossy(&resp_body));
+            if let Some(line) = self.body_log(&resp_body) {
+                eprintln!("{line}");
             }
 
             if let Some(w) = deprecation_warning(&headers) {
@@ -644,5 +660,23 @@ mod tests {
 
         assert_eq!(all.len(), 100);
         assert_eq!(mock.finish().len(), 1);
+    }
+
+    #[test]
+    fn verbose_log_leaves_out_the_body_when_asked() {
+        let verbose = Client::new("t".into(), true);
+        assert_eq!(
+            verbose.body_log(b"{\"password\":\"s3cret\"}").as_deref(),
+            Some("<-- body: {\"password\":\"s3cret\"}")
+        );
+
+        let hidden = verbose.without_body_log();
+        let line = hidden
+            .body_log(b"{\"password\":\"s3cret\"}")
+            .expect("a line");
+        assert!(!line.contains("s3cret"), "{line}");
+        assert!(line.contains("hidden"), "{line}");
+
+        assert_eq!(Client::new("t".into(), false).body_log(b"x"), None);
     }
 }

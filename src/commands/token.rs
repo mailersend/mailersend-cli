@@ -1,9 +1,10 @@
-use anyhow::Result;
+use anyhow::{bail, Context, Result};
 use clap::{Args, Subcommand};
 use serde_json::{json, Map, Value};
 
 use crate::api::{self, Client};
 use crate::cli::Ctx;
+use crate::envfile;
 use crate::output;
 use crate::prompt;
 use crate::util::{jpath, jstr, resolve_domain_id};
@@ -48,6 +49,12 @@ blocklist_monitoring_read, blocklist_monitoring_full, whatsapp_read, whatsapp_fu
         /// token scopes, comma-separated (required; see --help for the list)
         #[arg(long, value_delimiter = ',')]
         scopes: Option<Vec<String>>,
+        /// write the token to this env file instead of printing it
+        #[arg(long, value_name = "FILE")]
+        save_to: Option<std::path::PathBuf>,
+        /// env variable name for --save-to
+        #[arg(long, default_value = "MAILERSEND_API_KEY", requires = "save_to")]
+        env_key: String,
     },
     /// Update an API token
     #[command(arg_required_else_help = true)]
@@ -83,7 +90,9 @@ pub fn run(ctx: &Ctx, cmd: Cmd) -> Result<()> {
             name,
             domain,
             scopes,
-        } => create(ctx, &name, &domain, scopes),
+            save_to,
+            env_key,
+        } => create(ctx, &name, &domain, scopes, save_to.map(|f| (f, env_key))),
         Sub::Update { id, name } => update(ctx, &id, name),
         Sub::UpdateStatus { id, status } => update_status(ctx, &id, &status),
         Sub::Delete { id } => delete(ctx, &id),
@@ -148,7 +157,61 @@ fn create_token(client: &Client, name: &str, domain_id: &str, scopes: &[String])
     client.post("/token", &body)
 }
 
-fn create(ctx: &Ctx, name: &str, domain: &str, scopes: Option<Vec<String>>) -> Result<()> {
+/// Creates the token and writes it to the env file. Returns the response
+/// without the token, so nothing that prints it can leak it.
+fn create_saved(
+    client: &Client,
+    name: &str,
+    domain_id: &str,
+    scopes: &[String],
+    file: &std::path::Path,
+    env_key: &str,
+) -> Result<Value> {
+    // Before the create: the token is returned only once.
+    let target = envfile::Target::prepare(file, &[env_key.to_string()])?;
+
+    let quiet = client.clone().without_body_log();
+    let mut result = match create_token(&quiet, name, domain_id, scopes) {
+        Ok(r) => r,
+        Err(e) => {
+            target.abandon();
+            return Err(e);
+        }
+    };
+
+    let id = jpath(&result, "data.id");
+    let token = result["data"]
+        .as_object_mut()
+        .and_then(|d| d.remove("accessToken"))
+        .and_then(|t| t.as_str().map(str::to_string))
+        .filter(|t| !t.is_empty());
+    let Some(token) = token else {
+        target.abandon();
+        bail!("the API returned no access token for token {id}, nothing was saved");
+    };
+
+    target
+        .save(&[(env_key.to_string(), token)])
+        .with_context(|| {
+            format!(
+                "token {id} was created but could not be saved to {}. Delete it with \
+'mailersend token delete {id}' and create a new one",
+                file.display()
+            )
+        })?;
+
+    result["saved_to"] = json!(file.display().to_string());
+    result["env_key"] = json!(env_key);
+    Ok(result)
+}
+
+fn create(
+    ctx: &Ctx,
+    name: &str,
+    domain: &str,
+    scopes: Option<Vec<String>>,
+    save: Option<(std::path::PathBuf, String)>,
+) -> Result<()> {
     let client = ctx.client()?;
 
     let name = prompt::require_arg(name, "name", "Token name")?;
@@ -158,6 +221,19 @@ fn create(ctx: &Ctx, name: &str, domain: &str, scopes: Option<Vec<String>>) -> R
         resolve_domain_id(&client, domain)?
     };
     let scopes = prompt::require_slice_arg(&scopes.unwrap_or_default(), "scopes", "Token scopes")?;
+
+    if let Some((file, env_key)) = save {
+        let result = create_saved(&client, &name, &domain_id, &scopes, &file, &env_key)?;
+        if ctx.json {
+            return output::json(&result);
+        }
+        output::success(&format!(
+            "Token created successfully. ID: {}. Saved to {} as {env_key}.",
+            jpath(&result, "data.id"),
+            file.display()
+        ));
+        return Ok(());
+    }
 
     let result = create_token(&client, &name, &domain_id, &scopes)?;
 
@@ -231,7 +307,6 @@ fn delete(ctx: &Ctx, id: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::ENV_LOCK;
     use std::sync::{mpsc, Arc};
 
     struct Mock {
@@ -292,11 +367,7 @@ mod tests {
     }
 
     fn client_for(base: &str) -> Client {
-        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        std::env::set_var("MAILERSEND_API_BASE_URL", base);
-        let client = Client::new("test-token".into(), false);
-        std::env::remove_var("MAILERSEND_API_BASE_URL");
-        client
+        crate::testutil::local_client(base)
     }
 
     #[test]
@@ -402,5 +473,84 @@ mod tests {
             reqs.iter().any(|r| r == "GET /token/tok-1 "),
             "expected GET /token/tok-1, got {reqs:?}"
         );
+    }
+
+    use crate::testutil::{Mock as HttpMock, Reply};
+
+    fn env_path(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("ms-cli-token-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join(".env")
+    }
+
+    #[test]
+    fn save_to_writes_the_token_to_the_file_and_keeps_it_out_of_the_output() {
+        let mock = HttpMock::fixed(json!({
+            "data": {"id": "tok-9", "name": "app", "accessToken": "mlsn.s3cret"}
+        }));
+        let file = env_path("save");
+        std::fs::write(&file, "APP_ENV=local\n").unwrap();
+
+        let shown = create_saved(
+            &mock.client,
+            "app",
+            "",
+            &["email_full".to_string()],
+            &file,
+            "MAILERSEND_API_KEY",
+        )
+        .unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "APP_ENV=local\nMAILERSEND_API_KEY=mlsn.s3cret\n"
+        );
+        assert!(!shown.to_string().contains("s3cret"), "{shown}");
+        assert_eq!(shown["data"]["id"], "tok-9");
+        assert_eq!(shown["saved_to"], file.display().to_string());
+        assert_eq!(shown["env_key"], "MAILERSEND_API_KEY");
+        assert_eq!(mock.finish()[0].path(), "/token");
+    }
+
+    #[test]
+    fn save_to_a_file_that_cannot_be_written_creates_no_token() {
+        let mock = HttpMock::fixed(json!({"data": {"id": "tok-9", "accessToken": "mlsn.s3cret"}}));
+        let file = env_path("unwritable").join("missing-folder").join(".env");
+
+        let err =
+            create_saved(&mock.client, "app", "", &[], &file, "MAILERSEND_API_KEY").unwrap_err();
+
+        assert!(err.to_string().contains("cannot write"), "{err}");
+        assert!(mock.finish().is_empty(), "the API must not be called");
+    }
+
+    #[test]
+    fn a_failed_create_leaves_no_empty_env_file_behind() {
+        let mock = HttpMock::scripted(|_| Reply::status(422, json!({"message": "No scopes."})));
+        let file = env_path("failed");
+
+        let res = create_saved(&mock.client, "app", "", &[], &file, "MAILERSEND_API_KEY");
+
+        assert!(res.is_err());
+        assert!(!file.exists());
+        mock.finish();
+    }
+
+    #[test]
+    fn env_key_needs_save_to() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Wrap {
+            #[command(flatten)]
+            cmd: Cmd,
+        }
+        let base = ["x", "create", "--name", "a", "--scopes", "email_full"];
+        assert!(Wrap::try_parse_from(base).is_ok());
+        assert!(Wrap::try_parse_from([&base[..], &["--env-key", "API_KEY"]].concat()).is_err());
+        assert!(Wrap::try_parse_from(
+            [&base[..], &["--save-to", ".env", "--env-key", "API_KEY"]].concat()
+        )
+        .is_ok());
     }
 }

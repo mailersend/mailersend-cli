@@ -1,9 +1,10 @@
-use anyhow::Result;
+use anyhow::{bail, Context, Result};
 use clap::{Args, Subcommand};
 use serde_json::{json, Value};
 
 use crate::api::{self, Client};
 use crate::cli::Ctx;
+use crate::envfile;
 use crate::output;
 use crate::prompt;
 use crate::util::{jstr, resolve_domain_id};
@@ -46,6 +47,12 @@ enum Sub {
         /// whether the SMTP user is enabled
         #[arg(long, num_args = 0..=1, default_missing_value = "true")]
         enabled: Option<bool>,
+        /// write host, port, username and password to this env file
+        #[arg(long, value_name = "FILE")]
+        save_to: Option<std::path::PathBuf>,
+        /// prefix of the env variable names for --save-to (HOST, PORT, USERNAME, PASSWORD)
+        #[arg(long, default_value = "MAILERSEND_SMTP_", requires = "save_to")]
+        env_prefix: String,
     },
     /// Update an SMTP user
     #[command(arg_required_else_help = true)]
@@ -89,7 +96,16 @@ pub fn run(ctx: &Ctx, cmd: Cmd) -> Result<()> {
             domain,
             name,
             enabled,
-        } => create(ctx, &client, &domain, &name, enabled),
+            save_to,
+            env_prefix,
+        } => create(
+            ctx,
+            &client,
+            &domain,
+            &name,
+            enabled,
+            save_to.map(|f| (f, env_prefix)),
+        ),
         Sub::Update {
             smtp_user_id,
             domain,
@@ -157,12 +173,84 @@ fn get(ctx: &Ctx, client: &Client, domain: &str, smtp_user_id: &str) -> Result<(
     Ok(())
 }
 
+/// Creates the SMTP user and writes its credentials to the env file. Returns
+/// the response without the password.
+fn create_saved(
+    client: &Client,
+    domain_id: &str,
+    body: &Value,
+    file: &std::path::Path,
+    prefix: &str,
+) -> Result<Value> {
+    let keys = ["HOST", "PORT", "USERNAME", "PASSWORD"].map(|k| format!("{prefix}{k}"));
+    // Before the create: the password is returned only once.
+    let target = envfile::Target::prepare(file, &keys)?;
+
+    let quiet = client.clone().without_body_log();
+    let mut result = match quiet.post(&format!("/domains/{domain_id}/smtp-users"), body) {
+        Ok(r) => r,
+        Err(e) => {
+            target.abandon();
+            return Err(e);
+        }
+    };
+
+    let id = jstr(&result["data"], "id");
+    let password = result["data"]
+        .as_object_mut()
+        .and_then(|d| d.remove("password"))
+        .and_then(|p| p.as_str().map(str::to_string))
+        .filter(|p| !p.is_empty());
+    let Some(password) = password else {
+        target.abandon();
+        bail!("the API returned no password for SMTP user {id}, nothing was saved");
+    };
+
+    let d = &result["data"];
+    let host = Some(jstr(d, "server"))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| SMTP_HOST.to_string());
+    let values = [
+        host,
+        smtp_port(&jstr(d, "port")),
+        jstr(d, "username"),
+        password,
+    ];
+    let pairs: Vec<(String, String)> = keys.iter().cloned().zip(values).collect();
+
+    target.save(&pairs).with_context(|| {
+        format!(
+            "SMTP user {id} was created but could not be saved to {}. Delete it with \
+'mailersend smtp delete {id} --domain {domain_id}' and create a new one",
+            file.display()
+        )
+    })?;
+
+    result["saved_to"] = json!(file.display().to_string());
+    result["env_keys"] = json!(keys);
+    Ok(result)
+}
+
+pub const SMTP_HOST: &str = "smtp.mailersend.net";
+pub const SMTP_PORT: u16 = 587;
+
+/// The API describes the port as "587 or 2525"; the first one is the default.
+fn smtp_port(described: &str) -> String {
+    let digits: String = described.chars().take_while(char::is_ascii_digit).collect();
+    if digits.is_empty() {
+        SMTP_PORT.to_string()
+    } else {
+        digits
+    }
+}
+
 fn create(
     ctx: &Ctx,
     client: &Client,
     domain: &str,
     name: &str,
     enabled: Option<bool>,
+    save: Option<(std::path::PathBuf, String)>,
 ) -> Result<()> {
     let domain = prompt::require_arg(domain, "domain", "Domain name or ID")?;
     let domain_id = resolve_domain_id(client, &domain)?;
@@ -171,6 +259,20 @@ fn create(
     let mut body = json!({ "name": name });
     if let Some(v) = enabled {
         body["enabled"] = json!(v);
+    }
+
+    if let Some((file, prefix)) = save {
+        let result = create_saved(client, &domain_id, &body, &file, &prefix)?;
+        if ctx.json {
+            return output::json(&result);
+        }
+        output::success(&format!(
+            "SMTP user created successfully. ID: {}. Saved to {} as {prefix}HOST, {prefix}PORT, \
+{prefix}USERNAME and {prefix}PASSWORD.",
+            jstr(&result["data"], "id"),
+            file.display()
+        ));
+        return Ok(());
     }
 
     let result = client.post(&format!("/domains/{domain_id}/smtp-users"), &body)?;
@@ -183,6 +285,10 @@ fn create(
         "SMTP user created successfully. ID: {}",
         jstr(&result["data"], "id")
     ));
+    output::warn(
+        "The password is returned only once and was not shown. Create the user with \
+--save-to <file> to store it, or with --json to see it.",
+    );
     Ok(())
 }
 
@@ -231,7 +337,6 @@ fn delete(_ctx: &Ctx, client: &Client, domain: &str, smtp_user_id: &str) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::ENV_LOCK;
     use std::thread::JoinHandle;
 
     struct Captured {
@@ -268,13 +373,7 @@ mod tests {
             req.respond(resp).expect("respond");
             cap
         });
-        let client = {
-            let _guard = ENV_LOCK.lock().unwrap();
-            std::env::set_var("MAILERSEND_API_BASE_URL", &addr);
-            let client = Client::new("test-token".into(), false);
-            std::env::remove_var("MAILERSEND_API_BASE_URL");
-            client
-        };
+        let client = crate::testutil::local_client(&addr);
         (client, handle)
     }
 
@@ -329,7 +428,7 @@ mod tests {
     fn create_posts_smtp_user_body() {
         let (client, server) = mock(json!({"data": {"id": "smtp-new"}}));
 
-        create(&test_ctx(false), &client, "dom-1", "My User", None).expect("create");
+        create(&test_ctx(false), &client, "dom-1", "My User", None, None).expect("create");
 
         let cap = server.join().expect("server thread");
         assert_eq!(cap.method, "POST");
@@ -343,7 +442,15 @@ mod tests {
     fn create_includes_enabled_when_provided() {
         let (client, server) = mock(json!({"data": {"id": "smtp-new"}}));
 
-        create(&test_ctx(false), &client, "dom-1", "My User", Some(false)).expect("create");
+        create(
+            &test_ctx(false),
+            &client,
+            "dom-1",
+            "My User",
+            Some(false),
+            None,
+        )
+        .expect("create");
 
         let cap = server.join().expect("server thread");
         let body: Value = serde_json::from_str(&cap.body).expect("json body");
@@ -381,5 +488,88 @@ mod tests {
         let cap = server.join().expect("server thread");
         assert_eq!(cap.method, "DELETE");
         assert_eq!(cap.url, "/domains/dom-1/smtp-users/smtp-1");
+    }
+
+    fn created_user() -> Value {
+        json!({"data": {
+            "id": "smtp-9", "name": "app", "username": "MS_8PerdM@example.com",
+            "enabled": true, "server": "smtp.mailersend.net", "port": "587 or 2525",
+            "domain": "dom-1", "password": "mssp.s3cret"
+        }})
+    }
+
+    fn env_path(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("ms-cli-smtp-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join(".env")
+    }
+
+    #[test]
+    fn save_to_writes_the_credentials_and_keeps_the_password_out_of_the_output() {
+        let mock = crate::testutil::Mock::fixed(created_user());
+        let file = env_path("save");
+
+        let shown = create_saved(
+            &mock.client,
+            "dom-1",
+            &json!({"name": "app"}),
+            &file,
+            "MAILERSEND_SMTP_",
+        )
+        .unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "MAILERSEND_SMTP_HOST=smtp.mailersend.net\n\
+MAILERSEND_SMTP_PORT=587\n\
+MAILERSEND_SMTP_USERNAME=MS_8PerdM@example.com\n\
+MAILERSEND_SMTP_PASSWORD=mssp.s3cret\n"
+        );
+        assert!(!shown.to_string().contains("s3cret"), "{shown}");
+        assert_eq!(shown["data"]["username"], "MS_8PerdM@example.com");
+        assert_eq!(shown["saved_to"], file.display().to_string());
+        assert_eq!(mock.finish()[0].path(), "/domains/dom-1/smtp-users");
+    }
+
+    #[test]
+    fn save_to_takes_a_prefix_for_the_variable_names() {
+        let mock = crate::testutil::Mock::fixed(created_user());
+        let file = env_path("prefix");
+
+        create_saved(
+            &mock.client,
+            "dom-1",
+            &json!({"name": "app"}),
+            &file,
+            "MAIL_",
+        )
+        .unwrap();
+
+        let vars = crate::envfile::read(&file).unwrap();
+        let keys: Vec<&str> = vars.keys().map(String::as_str).collect();
+        assert_eq!(
+            keys,
+            ["MAIL_HOST", "MAIL_PASSWORD", "MAIL_PORT", "MAIL_USERNAME"]
+        );
+        mock.finish();
+    }
+
+    #[test]
+    fn save_to_a_file_that_cannot_be_written_creates_no_smtp_user() {
+        let mock = crate::testutil::Mock::fixed(created_user());
+        let file = env_path("unwritable").join("missing-folder").join(".env");
+
+        let err = create_saved(
+            &mock.client,
+            "dom-1",
+            &json!({"name": "app"}),
+            &file,
+            "MAIL_",
+        )
+        .unwrap_err();
+
+        assert!(err.to_string().contains("cannot write"), "{err}");
+        assert!(mock.finish().is_empty(), "the API must not be called");
     }
 }

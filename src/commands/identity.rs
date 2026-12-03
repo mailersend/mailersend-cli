@@ -351,7 +351,6 @@ fn resend(ctx: &Ctx, client: &Client, id_or_email: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::ENV_LOCK;
     use std::thread::JoinHandle;
 
     struct Captured {
@@ -388,13 +387,7 @@ mod tests {
             req.respond(resp).expect("respond");
             cap
         });
-        let client = {
-            let _guard = ENV_LOCK.lock().unwrap();
-            std::env::set_var("MAILERSEND_API_BASE_URL", &addr);
-            let client = Client::new("test-token".into(), false);
-            std::env::remove_var("MAILERSEND_API_BASE_URL");
-            client
-        };
+        let client = crate::testutil::local_client(&addr);
         (client, handle)
     }
 
