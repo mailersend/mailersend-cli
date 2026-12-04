@@ -1,0 +1,12 @@
+You're all set to send
+
+Your MailerSend account is set up. This email came from your domain through {{method}}, so your domain and your credentials work. Your app can send emails now.
+
+Sent from: {{domain}}
+Sent with: {{method_name}}
+Sent to: {{to}}
+
+Open your dashboard: {{dashboard_url}}
+Every email you send shows up in Activity, with its delivery, opens and clicks: {{activity_url}}
+
+You get this email because you set up MailerSend with the MailerSend CLI. It goes only to you.

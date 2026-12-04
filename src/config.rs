@@ -54,6 +54,10 @@ pub fn setup_claim_url() -> String {
     format!("{}/agent-setup/claim", app_base_url())
 }
 
+pub fn setup_test_email_url() -> String {
+    format!("{}/agent-setup/test-email", app_base_url())
+}
+
 pub fn device_code_url() -> String {
     format!("{}/oauth/device/code", app_base_url())
 }

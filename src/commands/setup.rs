@@ -280,7 +280,11 @@ fn plan_url(billing_url: &str, plan: Plan, quota: u64, interval: Option<Interval
 
 // ---------------------------------------------------------- test email
 
-const SUBJECT: &str = "MailerSend test email";
+const SUBJECT: &str = "Your MailerSend setup works";
+const FROM_NAME: &str = "MailerSend";
+// Used when the app can't be reached. The app serves the current email at config::setup_test_email_url().
+const HTML_TEMPLATE: &str = include_str!("test_email.html");
+const TEXT_TEMPLATE: &str = include_str!("test_email.txt");
 
 /// What became of the test email while the command waited.
 #[derive(Debug, PartialEq)]
@@ -323,28 +327,127 @@ fn sender_domain(from: &str) -> &str {
     from.rsplit('@').next().unwrap_or(from)
 }
 
-fn text_part(from: &str) -> String {
-    format!(
-        "This is a test email from the MailerSend CLI. If you can read it, sending from {} works.",
-        sender_domain(from)
-    )
+/// How the test email is sent, named in its content.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Via {
+    Api,
+    Smtp,
 }
 
-fn html_part(from: &str) -> String {
-    format!(
-        "<p>This is a test email from the MailerSend CLI.</p>\
-<p>If you can read it, sending from <strong>{}</strong> works.</p>",
-        sender_domain(from)
-    )
+impl Via {
+    fn name(self) -> &'static str {
+        match self {
+            Via::Api => "API",
+            Via::Smtp => "SMTP",
+        }
+    }
+
+    fn in_sentence(self) -> &'static str {
+        match self {
+            Via::Api => "the API",
+            Via::Smtp => "SMTP",
+        }
+    }
 }
 
-fn email_body(from: &str, to: &str) -> Value {
+/// The test email with `{{domain}}`, `{{to}}`, `{{method}}` and
+/// `{{method_name}}` still to fill in.
+#[derive(Clone, Debug, PartialEq)]
+struct EmailContent {
+    subject: String,
+    from_name: String,
+    html: String,
+    text: String,
+}
+
+impl EmailContent {
+    fn builtin() -> Self {
+        let app = config::app_base_url();
+        let links = |template: &str, escape: fn(&str) -> String| {
+            template
+                .replace("{{dashboard_url}}", &escape(&format!("{app}/dashboard")))
+                .replace("{{activity_url}}", &escape(&format!("{app}/activity")))
+        };
+        EmailContent {
+            subject: SUBJECT.to_string(),
+            from_name: FROM_NAME.to_string(),
+            html: links(HTML_TEMPLATE, escape_html),
+            text: links(TEXT_TEMPLATE, str::to_string),
+        }
+    }
+
+    /// The email the app serves, so it can change without a CLI release.
+    /// The built-in one when the app can't be reached or answers with
+    /// something else.
+    fn load(url: &str, verbose: bool) -> Self {
+        Self::fetch(url).unwrap_or_else(|e| {
+            if verbose {
+                eprintln!("Using the built-in test email: {e:#}");
+            }
+            Self::builtin()
+        })
+    }
+
+    fn fetch(url: &str) -> Result<Self> {
+        let body: Value = crate::http::agent(url)
+            .get(url)
+            .timeout(Duration::from_secs(10))
+            .set("Accept", "application/json")
+            .set(
+                "User-Agent",
+                &format!("mailersend-cli/{}", crate::cli::VERSION),
+            )
+            .call()
+            .with_context(|| format!("cannot load the test email from {url}"))?
+            .into_json()
+            .context("the test email is not JSON")?;
+        let field = |name: &str| {
+            let value = jstr(&body, name);
+            if value.is_empty() {
+                bail!("the test email has no {name}");
+            }
+            Ok(value)
+        };
+        Ok(EmailContent {
+            subject: field("subject")?,
+            from_name: field("from_name").unwrap_or_else(|_| FROM_NAME.to_string()),
+            html: field("html")?,
+            text: field("text")?,
+        })
+    }
+
+    fn html(&self, from: &str, to: &str, via: Via) -> String {
+        fill(&self.html, from, to, via, escape_html)
+    }
+
+    fn text(&self, from: &str, to: &str, via: Via) -> String {
+        fill(&self.text, from, to, via, str::to_string)
+    }
+}
+
+fn fill(template: &str, from: &str, to: &str, via: Via, escape: fn(&str) -> String) -> String {
+    template
+        .replace("{{method_name}}", &escape(via.name()))
+        .replace("{{method}}", &escape(via.in_sentence()))
+        .replace("{{domain}}", &escape(sender_domain(from)))
+        .replace("{{to}}", &escape(to))
+}
+
+fn escape_html(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+fn email_body(content: &EmailContent, from: &str, to: &str) -> Value {
     json!({
-        "from": { "email": from, "name": "MailerSend test" },
+        "from": { "email": from, "name": content.from_name },
         "to": [{ "email": to }],
-        "subject": SUBJECT,
-        "text": text_part(from),
-        "html": html_part(from),
+        "subject": content.subject,
+        "text": content.text(from, to, Via::Api),
+        "html": content.html(from, to, Via::Api),
     })
 }
 
@@ -419,23 +522,31 @@ fn smtp_transport(s: &SmtpSettings) -> Result<lettre::SmtpTransport> {
 }
 
 /// Sends through an SMTP transport and returns the id from the server reply.
-fn send_smtp(transport: &lettre::SmtpTransport, from: &str, to: &str) -> Result<Option<String>> {
+fn send_smtp(
+    transport: &lettre::SmtpTransport,
+    content: &EmailContent,
+    from: &str,
+    to: &str,
+) -> Result<Option<String>> {
     use lettre::message::{Mailbox, MultiPart};
     use lettre::Transport;
 
-    let sender: Mailbox = format!("MailerSend test <{from}>")
-        .parse()
-        .with_context(|| format!("{from:?} is not an email address"))?;
+    // From its parts, so a name from the app with a comma or a quote can't break the address
+    let sender = Mailbox::new(
+        Some(content.from_name.clone()),
+        from.parse()
+            .with_context(|| format!("{from:?} is not an email address"))?,
+    );
     let recipient: Mailbox = to
         .parse()
         .with_context(|| format!("{to:?} is not an email address"))?;
     let email = lettre::Message::builder()
         .from(sender)
         .to(recipient)
-        .subject(SUBJECT)
+        .subject(content.subject.as_str())
         .multipart(MultiPart::alternative_plain_html(
-            text_part(from),
-            html_part(from),
+            content.text(from, to, Via::Smtp),
+            content.html(from, to, Via::Smtp),
         ))
         .context("failed to build the test email")?;
 
@@ -499,12 +610,13 @@ fn test_email(
     let client = ctx.client()?;
     let domain = crate::prompt::require_arg(domain, "domain", "Domain name or ID")?;
     let (from, to) = sender_and_recipient(&client, &domain)?;
+    let content = EmailContent::load(&config::setup_test_email_url(), ctx.verbose);
 
     let vars = env_file.map(envfile::read).transpose()?;
     let (via, message_id) = match (env_file, &vars) {
         (Some(file), Some(vars)) if smtp => {
             let settings = smtp_settings(vars, env_prefix, file)?;
-            let id = send_smtp(&smtp_transport(&settings)?, &from, &to)?;
+            let id = send_smtp(&smtp_transport(&settings)?, &content, &from, &to)?;
             (
                 format!("SMTP with the credentials in {}", file.display()),
                 id,
@@ -512,7 +624,7 @@ fn test_email(
         }
         (Some(file), Some(vars)) => {
             let saved = Client::new(api_key(vars, env_key, file)?, ctx.verbose);
-            let id = send_api(&saved, &email_body(&from, &to))?;
+            let id = send_api(&saved, &email_body(&content, &from, &to))?;
             (
                 format!("the API with {env_key} from {}", file.display()),
                 id,
@@ -520,7 +632,7 @@ fn test_email(
         }
         _ => (
             "the API with the CLI login".to_string(),
-            send_api(&client, &email_body(&from, &to))?,
+            send_api(&client, &email_body(&content, &from, &to))?,
         ),
     };
 
@@ -888,13 +1000,86 @@ mod tests {
 
     #[test]
     fn email_body_has_one_recipient_and_both_parts() {
-        let body = email_body("test@example.com", "owner@example.com");
+        let body = email_body(
+            &EmailContent::builtin(),
+            "test@example.com",
+            "owner@example.com",
+        );
 
         assert_eq!(body["from"]["email"], "test@example.com");
         assert_eq!(body["to"], json!([{"email": "owner@example.com"}]));
         assert_eq!(body["subject"], SUBJECT);
+        assert_eq!(body["from"]["name"], FROM_NAME);
         assert!(body["text"].as_str().unwrap().contains("example.com"));
         assert!(body["html"].as_str().unwrap().contains("example.com"));
+    }
+
+    #[test]
+    fn test_email_names_the_domain_and_how_it_was_sent() {
+        let content = EmailContent::builtin();
+        let html = content.html("test@example.com", "owner@example.com", Via::Smtp);
+        let text = content.text("test@example.com", "owner@example.com", Via::Api);
+
+        assert!(!html.contains("{{"), "a placeholder is left in the html");
+        assert!(!text.contains("{{"), "a placeholder is left in the text");
+        assert!(html.contains("through SMTP"));
+        assert!(html.contains(">example.com<"));
+        assert!(html.contains(">owner@example.com<"));
+        assert!(html.contains("/dashboard\""));
+        assert!(text.contains("through the API"));
+        assert!(text.contains("Sent from: example.com"));
+    }
+
+    #[test]
+    fn test_email_escapes_what_it_puts_in_the_html() {
+        let html =
+            EmailContent::builtin().html("test@example.com", "a<b>\"c&d@example.com", Via::Api);
+
+        assert!(html.contains("a&lt;b&gt;&quot;c&amp;d@example.com"));
+    }
+
+    #[test]
+    fn test_email_comes_from_the_app() {
+        let mock = Mock::fixed(json!({
+            "subject": "From the app",
+            "from_name": "MailerSend team",
+            "html": "<p>{{domain}} through {{method}} to {{to}}</p>",
+            "text": "{{domain}} with {{method_name}}",
+        }));
+        let url = format!("{}/agent-setup/test-email", mock.base);
+
+        let content = EmailContent::load(&url, false);
+
+        assert_eq!(content.subject, "From the app");
+        assert_eq!(content.from_name, "MailerSend team");
+        assert_eq!(
+            content.html("test@example.com", "a&b@example.com", Via::Smtp),
+            "<p>example.com through SMTP to a&amp;b@example.com</p>"
+        );
+        assert_eq!(
+            content.text("test@example.com", "owner@example.com", Via::Api),
+            "example.com with API"
+        );
+        let reqs = mock.finish();
+        assert_eq!(
+            (reqs[0].method.as_str(), reqs[0].path()),
+            ("GET", "/agent-setup/test-email")
+        );
+    }
+
+    #[test]
+    fn test_email_is_the_built_in_one_when_the_app_has_none() {
+        let unreachable = EmailContent::load("http://127.0.0.1:1/agent-setup/test-email", false);
+        let mock = Mock::scripted(|_| Reply::status(404, json!({"message": "Not Found"})));
+        let missing = EmailContent::load(&format!("{}/agent-setup/test-email", mock.base), false);
+        let empty = Mock::fixed(json!({"subject": "Only a subject"}));
+        let incomplete = EmailContent::load(&format!("{}/x", empty.base), false);
+
+        assert_eq!(unreachable, EmailContent::builtin());
+        assert_eq!(missing, EmailContent::builtin());
+        assert_eq!(incomplete, EmailContent::builtin());
+        mock.finish();
+        empty.finish();
     }
 
     #[test]
@@ -902,7 +1087,11 @@ mod tests {
         let mock =
             Mock::scripted(|_| Reply::status(202, json!({})).header("x-message-id", "msg-123"));
 
-        let id = send_api(&mock.client, &email_body("a@example.com", "b@example.com")).unwrap();
+        let id = send_api(
+            &mock.client,
+            &email_body(&EmailContent::builtin(), "a@example.com", "b@example.com"),
+        )
+        .unwrap();
 
         assert_eq!(id.as_deref(), Some("msg-123"));
         let reqs = mock.finish();
@@ -1028,7 +1217,13 @@ mod tests {
             .port(port)
             .build();
 
-        let id = send_smtp(&transport, "test@example.com", "owner@example.com").unwrap();
+        let id = send_smtp(
+            &transport,
+            &EmailContent::builtin(),
+            "test@example.com",
+            "owner@example.com",
+        )
+        .unwrap();
         drop(transport);
 
         assert_eq!(id.as_deref(), Some("61eec2dc16ae8b627a4b87e7"));
@@ -1044,6 +1239,39 @@ mod tests {
         assert_eq!(lines.iter().filter(|l| l.starts_with("RCPT TO")).count(), 1);
         assert!(
             lines.iter().any(|l| l == &format!("Subject: {SUBJECT}")),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn send_smtp_takes_any_sender_name_from_the_app() {
+        let (port, server) = fake_smtp();
+        let transport = lettre::SmtpTransport::builder_dangerous("127.0.0.1")
+            .port(port)
+            .build();
+        let content = EmailContent {
+            from_name: "MailerSend, \"Setup\" <team>".to_string(),
+            ..EmailContent::builtin()
+        };
+
+        send_smtp(
+            &transport,
+            &content,
+            "test@example.com",
+            "owner@example.com",
+        )
+        .unwrap();
+        drop(transport);
+
+        let lines = server.join().unwrap();
+        assert!(
+            lines.iter().any(|l| l == "MAIL FROM:<test@example.com>"),
+            "{lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.starts_with("From: ") && l.ends_with("<test@example.com>")),
             "{lines:?}"
         );
     }
