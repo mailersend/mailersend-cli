@@ -531,9 +531,12 @@ fn send_smtp(
     use lettre::message::{Mailbox, MultiPart};
     use lettre::Transport;
 
-    let sender: Mailbox = format!("{} <{from}>", content.from_name)
-        .parse()
-        .with_context(|| format!("{from:?} is not an email address"))?;
+    // From its parts, so a name from the app with a comma or a quote can't break the address
+    let sender = Mailbox::new(
+        Some(content.from_name.clone()),
+        from.parse()
+            .with_context(|| format!("{from:?} is not an email address"))?,
+    );
     let recipient: Mailbox = to
         .parse()
         .with_context(|| format!("{to:?} is not an email address"))?;
@@ -1236,6 +1239,39 @@ mod tests {
         assert_eq!(lines.iter().filter(|l| l.starts_with("RCPT TO")).count(), 1);
         assert!(
             lines.iter().any(|l| l == &format!("Subject: {SUBJECT}")),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn send_smtp_takes_any_sender_name_from_the_app() {
+        let (port, server) = fake_smtp();
+        let transport = lettre::SmtpTransport::builder_dangerous("127.0.0.1")
+            .port(port)
+            .build();
+        let content = EmailContent {
+            from_name: "MailerSend, \"Setup\" <team>".to_string(),
+            ..EmailContent::builtin()
+        };
+
+        send_smtp(
+            &transport,
+            &content,
+            "test@example.com",
+            "owner@example.com",
+        )
+        .unwrap();
+        drop(transport);
+
+        let lines = server.join().unwrap();
+        assert!(
+            lines.iter().any(|l| l == "MAIL FROM:<test@example.com>"),
+            "{lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.starts_with("From: ") && l.ends_with("<test@example.com>")),
             "{lines:?}"
         );
     }
