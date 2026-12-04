@@ -280,7 +280,8 @@ fn plan_url(billing_url: &str, plan: Plan, quota: u64, interval: Option<Interval
 
 // ---------------------------------------------------------- test email
 
-const SUBJECT: &str = "MailerSend test email";
+const SUBJECT: &str = "Your MailerSend setup works";
+const HTML_TEMPLATE: &str = include_str!("test_email.html");
 
 /// What became of the test email while the command waited.
 #[derive(Debug, PartialEq)]
@@ -323,28 +324,71 @@ fn sender_domain(from: &str) -> &str {
     from.rsplit('@').next().unwrap_or(from)
 }
 
-fn text_part(from: &str) -> String {
+/// How the test email is sent, named in its content.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Via {
+    Api,
+    Smtp,
+}
+
+impl Via {
+    fn name(self) -> &'static str {
+        match self {
+            Via::Api => "API",
+            Via::Smtp => "SMTP",
+        }
+    }
+
+    fn in_sentence(self) -> &'static str {
+        match self {
+            Via::Api => "the API",
+            Via::Smtp => "SMTP",
+        }
+    }
+}
+
+fn text_part(from: &str, to: &str, via: Via) -> String {
+    let app = config::app_base_url();
     format!(
-        "This is a test email from the MailerSend CLI. If you can read it, sending from {} works.",
-        sender_domain(from)
+        "You're all set to send\n\n\
+Your MailerSend account is set up. This email came from your domain through {}, so your \
+domain and your credentials work. Your app can send emails now.\n\n\
+Sent from: {}\nSent with: {}\nSent to: {to}\n\n\
+Open your dashboard: {app}/dashboard\n\
+Every email you send shows up in Activity, with its delivery, opens and clicks: {app}/activity\n\n\
+You get this email because you set up MailerSend with the MailerSend CLI. It goes only to you.\n",
+        via.in_sentence(),
+        sender_domain(from),
+        via.name(),
     )
 }
 
-fn html_part(from: &str) -> String {
-    format!(
-        "<p>This is a test email from the MailerSend CLI.</p>\
-<p>If you can read it, sending from <strong>{}</strong> works.</p>",
-        sender_domain(from)
-    )
+fn html_part(from: &str, to: &str, via: Via) -> String {
+    let app = escape_html(&config::app_base_url());
+    HTML_TEMPLATE
+        .replace("{{method}}", via.in_sentence())
+        .replace("{{method_name}}", via.name())
+        .replace("{{domain}}", &escape_html(sender_domain(from)))
+        .replace("{{to}}", &escape_html(to))
+        .replace("{{dashboard_url}}", &format!("{app}/dashboard"))
+        .replace("{{activity_url}}", &format!("{app}/activity"))
+}
+
+fn escape_html(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
 }
 
 fn email_body(from: &str, to: &str) -> Value {
     json!({
-        "from": { "email": from, "name": "MailerSend test" },
+        "from": { "email": from, "name": "MailerSend" },
         "to": [{ "email": to }],
         "subject": SUBJECT,
-        "text": text_part(from),
-        "html": html_part(from),
+        "text": text_part(from, to, Via::Api),
+        "html": html_part(from, to, Via::Api),
     })
 }
 
@@ -423,7 +467,7 @@ fn send_smtp(transport: &lettre::SmtpTransport, from: &str, to: &str) -> Result<
     use lettre::message::{Mailbox, MultiPart};
     use lettre::Transport;
 
-    let sender: Mailbox = format!("MailerSend test <{from}>")
+    let sender: Mailbox = format!("MailerSend <{from}>")
         .parse()
         .with_context(|| format!("{from:?} is not an email address"))?;
     let recipient: Mailbox = to
@@ -434,8 +478,8 @@ fn send_smtp(transport: &lettre::SmtpTransport, from: &str, to: &str) -> Result<
         .to(recipient)
         .subject(SUBJECT)
         .multipart(MultiPart::alternative_plain_html(
-            text_part(from),
-            html_part(from),
+            text_part(from, to, Via::Smtp),
+            html_part(from, to, Via::Smtp),
         ))
         .context("failed to build the test email")?;
 
@@ -895,6 +939,27 @@ mod tests {
         assert_eq!(body["subject"], SUBJECT);
         assert!(body["text"].as_str().unwrap().contains("example.com"));
         assert!(body["html"].as_str().unwrap().contains("example.com"));
+    }
+
+    #[test]
+    fn test_email_names_the_domain_and_how_it_was_sent() {
+        let html = html_part("test@example.com", "owner@example.com", Via::Smtp);
+        let text = text_part("test@example.com", "owner@example.com", Via::Api);
+
+        assert!(!html.contains("{{"), "a placeholder is left in the html");
+        assert!(html.contains("through SMTP"));
+        assert!(html.contains(">example.com<"));
+        assert!(html.contains(">owner@example.com<"));
+        assert!(html.contains("/dashboard\""));
+        assert!(text.contains("through the API"));
+        assert!(text.contains("Sent from: example.com"));
+    }
+
+    #[test]
+    fn test_email_escapes_what_it_puts_in_the_html() {
+        let html = html_part("test@example.com", "a<b>\"c&d@example.com", Via::Api);
+
+        assert!(html.contains("a&lt;b&gt;&quot;c&amp;d@example.com"));
     }
 
     #[test]
