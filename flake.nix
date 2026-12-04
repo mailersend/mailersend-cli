@@ -11,7 +11,7 @@
 
   outputs = { self, nixpkgs, flake-utils, vesnik }:
     let
-      version = "3.2.0";
+      version = "3.3.0";
 
       # Map nix system to Rust target triples (cargo-dist artifact naming)
       systemMap = {
@@ -23,10 +23,10 @@
 
       # SHA256 hashes for each platform (updated by CI on release)
       hashes = {
-        "x86_64-linux" = "sha256-u/TsA5YZOahyHA68eYqgDplQMBnkb7GpDDoUTdbFQ4o=";
-        "aarch64-linux" = "sha256-q91DNF67JDraLR1sBI5ges1sT+bWudnBz5ghz53yGR8=";
-        "x86_64-darwin" = "sha256-pSnBUtLBplh1mSVIAyoQNdf4pAhtb8VtHYx4bXD3OA4=";
-        "aarch64-darwin" = "sha256-djL/mvuf5cqYYupmd0jtlWxmT8uLhGGUwcfTYhvXMO8=";
+        "x86_64-linux" = "sha256-Fil7jnZo+2GtNSF/tggl87sgZTBHZfwfG9807eKvrBM=";
+        "aarch64-linux" = "sha256-7tE6teTq+Osvc/8peBfP62Juta5nBIEAvhEPmeA6G3g=";
+        "x86_64-darwin" = "sha256-j2qatW0dxJRdb/WX5QyFDF0VnEv5xdro/5bhNmdEtkE=";
+        "aarch64-darwin" = "sha256-bi5ZywKaS/vPLXHNnKXtASUc/W48ezfKiGs+tgGCPTA=";
       };
     in
     flake-utils.lib.eachDefaultSystem (system:
