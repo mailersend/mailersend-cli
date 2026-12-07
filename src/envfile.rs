@@ -4,7 +4,10 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
+
+/// Some Windows editors start a UTF-8 file with it.
+const BOM: &str = "\u{feff}";
 
 /// Makes sure `path` can be written before a credential is created, since
 /// tokens and SMTP passwords are returned only once. Creates the file (mode
@@ -30,13 +33,25 @@ pub struct Target {
 }
 
 impl Target {
-    /// Checks the key names and that the file can be written, before the
-    /// credential exists.
+    /// Checks the key names, that git doesn't track the file and that the
+    /// file can be read and written, before the credential exists.
     pub fn prepare(path: &Path, keys: &[String]) -> Result<Target> {
         if let Some(bad) = keys.iter().find(|k| !valid_key(k)) {
             bail!("{bad:?} is not a valid env variable name");
         }
+        // .gitignore doesn't stop git from committing a file it already tracks
+        if git_tracked(path) == Some(true) {
+            bail!(
+                "{} is committed to git, so the credentials would end up in your git history. \
+Stop tracking it with `git rm --cached {}` and add it to .gitignore, or save them to another file",
+                path.display(),
+                path.display()
+            );
+        }
         let created = prepare(path)?;
+        if !created {
+            read_text(path)?;
+        }
         Ok(Target {
             path: path.to_path_buf(),
             created,
@@ -72,11 +87,20 @@ pub fn set(path: &Path, pairs: &[(String, String)]) -> Result<()> {
         }
     }
     prepare(path)?;
-    let content =
-        std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
+    let text = read_text(path)?;
+    let (bom, content) = match text.strip_prefix(BOM) {
+        Some(rest) => (BOM, rest),
+        None => ("", text.as_str()),
+    };
+    let newline = if content.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
 
     let mut written = vec![false; pairs.len()];
-    let mut out = String::with_capacity(content.len() + 64);
+    let mut out = String::with_capacity(text.len() + 64);
+    out.push_str(bom);
     for line in content.split_inclusive('\n') {
         let body = line.trim_end_matches(['\r', '\n']);
         let ending = &line[body.len()..];
@@ -96,10 +120,10 @@ pub fn set(path: &Path, pairs: &[(String, String)]) -> Result<()> {
         if written[i] {
             continue;
         }
-        if !out.is_empty() && !out.ends_with('\n') {
-            out.push('\n');
+        if out.len() > bom.len() && !out.ends_with('\n') {
+            out.push_str(newline);
         }
-        out.push_str(&format!("{key}={}\n", quote(value)));
+        out.push_str(&format!("{key}={}{newline}", quote(value)));
     }
 
     std::fs::write(path, out).with_context(|| format!("cannot write to {}", path.display()))
@@ -107,9 +131,9 @@ pub fn set(path: &Path, pairs: &[(String, String)]) -> Result<()> {
 
 /// Every `KEY=value` pair in the file, with quotes removed.
 pub fn read(path: &Path) -> Result<BTreeMap<String, String>> {
-    let content =
-        std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
+    let content = read_text(path)?;
     Ok(content
+        .trim_start_matches(BOM)
         .lines()
         .filter_map(split_line)
         .map(|(_, key, raw)| (key.to_string(), unquote(raw)))
@@ -125,9 +149,32 @@ pub fn valid_key(key: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
+/// The file's text, or an error that says how to fix a file that isn't UTF-8.
+fn read_text(path: &Path) -> Result<String> {
+    let bytes = std::fs::read(path).with_context(|| format!("cannot read {}", path.display()))?;
+    String::from_utf8(bytes).map_err(|_| {
+        anyhow!(
+            "{} is not UTF-8 (Windows PowerShell saves files as UTF-16 by default). \
+Save it as UTF-8 and run the command again",
+            path.display()
+        )
+    })
+}
+
 /// `Some(false)` when the file is inside a git repository and not ignored,
 /// `Some(true)` when it is ignored, `None` outside a repository or without git.
 pub fn git_ignored(path: &Path) -> Option<bool> {
+    git_check(path, &["check-ignore", "-q"])
+}
+
+/// `Some(true)` when git tracks the file, `Some(false)` when it doesn't,
+/// `None` outside a repository or without git.
+pub fn git_tracked(path: &Path) -> Option<bool> {
+    git_check(path, &["ls-files", "--error-unmatch"])
+}
+
+/// Runs a git command that exits 0 for yes and 1 for no on the file.
+fn git_check(path: &Path, args: &[&str]) -> Option<bool> {
     let dir = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -135,7 +182,8 @@ pub fn git_ignored(path: &Path) -> Option<bool> {
     let status = std::process::Command::new("git")
         .arg("-C")
         .arg(dir)
-        .args(["check-ignore", "-q", "--"])
+        .args(args)
+        .arg("--")
         .arg(path.file_name()?)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -363,6 +411,82 @@ mod tests {
 
         assert_eq!(git_ignored(&dir.join(".env")), Some(true));
         assert_eq!(git_ignored(&dir.join("config.env")), Some(false));
+    }
+
+    #[test]
+    fn set_keeps_a_byte_order_mark_and_the_crlf_line_endings() {
+        let f = tmp_dir("bom").join(".env");
+        std::fs::write(&f, "\u{feff}MAILERSEND_API_KEY=old\r\nPORT=3000").unwrap();
+
+        set(
+            &f,
+            &pairs(&[("MAILERSEND_API_KEY", "mlsn.new"), ("MAIL_HOST", "smtp")]),
+        )
+        .unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(&f).unwrap(),
+            "\u{feff}MAILERSEND_API_KEY=mlsn.new\r\nPORT=3000\r\nMAIL_HOST=smtp\r\n"
+        );
+        assert_eq!(read(&f).unwrap()["MAILERSEND_API_KEY"], "mlsn.new");
+    }
+
+    #[test]
+    fn set_writes_after_a_file_with_only_a_byte_order_mark() {
+        let f = tmp_dir("bom-only").join(".env");
+        std::fs::write(&f, "\u{feff}").unwrap();
+
+        set(&f, &pairs(&[("K", "v")])).unwrap();
+
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "\u{feff}K=v\n");
+    }
+
+    #[test]
+    fn target_refuses_a_file_that_is_not_utf8_before_the_credential_exists() {
+        let f = tmp_dir("utf16").join(".env");
+        // "PORT=3000\r\n" as Windows PowerShell 5.1 writes it: UTF-16 LE with a byte-order mark
+        let utf16: Vec<u8> = [0xFF, 0xFE]
+            .into_iter()
+            .chain("PORT=3000\r\n".encode_utf16().flat_map(u16::to_le_bytes))
+            .collect();
+        std::fs::write(&f, &utf16).unwrap();
+
+        let err = Target::prepare(&f, &["MAILERSEND_API_KEY".to_string()])
+            .err()
+            .expect("error");
+
+        assert!(err.to_string().contains("is not UTF-8"), "{err}");
+        assert_eq!(std::fs::read(&f).unwrap(), utf16);
+    }
+
+    #[test]
+    fn target_refuses_a_file_git_tracks_even_when_gitignore_lists_it() {
+        let dir = tmp_dir("git-tracked");
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(args)
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+        };
+        if !git(&["init", "-q"]) {
+            return; // no git on this machine
+        }
+        std::fs::write(dir.join(".gitignore"), ".env\nlocal.env\n").unwrap();
+        std::fs::write(dir.join(".env"), "PORT=3000\n").unwrap();
+        assert!(git(&["add", "-f", ".env"]));
+
+        let err = Target::prepare(&dir.join(".env"), &["K".to_string()])
+            .err()
+            .expect("error");
+
+        assert!(err.to_string().contains("is committed to git"), "{err}");
+        assert!(err.to_string().contains("git rm --cached"), "{err}");
+        assert_eq!(git_tracked(&dir.join(".env")), Some(true));
+        assert_eq!(git_tracked(&dir.join("local.env")), Some(false));
+        assert!(Target::prepare(&dir.join("local.env"), &["K".to_string()]).is_ok());
     }
 
     #[test]
