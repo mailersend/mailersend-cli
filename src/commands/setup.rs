@@ -97,8 +97,10 @@ and no request is sent."
     /// Add the MailerSend MCP server to your coding agent
     #[command(
         long_about = "Add the MailerSend MCP server to the config of your coding agent. \
-The agent is detected from the terminal the command runs in.\n\n\
-Claude Code: .mcp.json, Cursor: .cursor/mcp.json, VS Code: .vscode/mcp.json. \
+The agent is detected from the terminal the command runs in. Codex can't be \
+detected, pass --agent codex.\n\n\
+Claude Code: .mcp.json, Cursor: .cursor/mcp.json, VS Code: .vscode/mcp.json, \
+Codex: .codex/config.toml (Codex reads it only in a trusted project). \
 Other servers in the file stay as they are. No credentials are written, the MCP server \
 asks you to log in on first use."
     )]
@@ -683,6 +685,7 @@ enum Agent {
     Cursor,
     #[value(name = "vscode")]
     VsCode,
+    Codex,
 }
 
 impl Agent {
@@ -691,6 +694,7 @@ impl Agent {
             Agent::ClaudeCode => "Claude Code",
             Agent::Cursor => "Cursor",
             Agent::VsCode => "VS Code",
+            Agent::Codex => "Codex",
         }
     }
 }
@@ -711,10 +715,10 @@ fn detect_agent(env: impl Fn(&str) -> Option<String>) -> Option<Agent> {
     }
 }
 
-/// Where the agent reads its project MCP servers from: the file, the key the
-/// servers sit under, and the entry for a remote HTTP server.
-fn mcp_entry(agent: Agent) -> (PathBuf, &'static str, Value) {
-    match agent {
+/// Where an agent with a JSON config reads its project MCP servers from: the
+/// file, the key the servers sit under, and the entry for a remote HTTP server.
+fn mcp_entry(agent: Agent) -> Option<(PathBuf, &'static str, Value)> {
+    Some(match agent {
         Agent::ClaudeCode => (
             PathBuf::from(".mcp.json"),
             "mcpServers",
@@ -730,18 +734,27 @@ fn mcp_entry(agent: Agent) -> (PathBuf, &'static str, Value) {
             "servers",
             json!({ "type": "http", "url": MCP_URL }),
         ),
-    }
+        Agent::Codex => return None,
+    })
 }
 
 /// Adds the MailerSend server to the agent's MCP config in `dir` and returns
 /// the file. Other servers in the file stay as they are.
 fn install_mcp(dir: &Path, agent: Agent) -> Result<PathBuf> {
-    let (relative, key, entry) = mcp_entry(agent);
-    let file = if dir == Path::new(".") {
-        relative
-    } else {
-        dir.join(relative)
+    let in_dir = |relative: PathBuf| {
+        if dir == Path::new(".") {
+            relative
+        } else {
+            dir.join(relative)
+        }
     };
+    match mcp_entry(agent) {
+        Some((relative, key, entry)) => install_json_mcp(in_dir(relative), key, entry),
+        None => install_codex_mcp(in_dir(Path::new(".codex").join("config.toml"))),
+    }
+}
+
+fn install_json_mcp(file: PathBuf, key: &str, entry: Value) -> Result<PathBuf> {
     let by_hand = || format!("Add it by hand under {key:?}: \"mailersend\": {entry}");
 
     let mut root = match std::fs::read_to_string(&file) {
@@ -779,11 +792,50 @@ fn install_mcp(dir: &Path, agent: Agent) -> Result<PathBuf> {
     Ok(file)
 }
 
+/// Appends the MailerSend table to Codex's TOML config. A file that already
+/// has the table is left alone when it points at the MailerSend URL.
+fn install_codex_mcp(file: PathBuf) -> Result<PathBuf> {
+    const TABLE: &str = "[mcp_servers.mailersend]";
+    let url_line = format!("url = \"{MCP_URL}\"");
+    let by_hand = || format!("Add it by hand:\n{TABLE}\n{url_line}");
+
+    let mut text = match std::fs::read_to_string(&file) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e).with_context(|| format!("cannot read {}", file.display())),
+    };
+    if text.lines().any(|line| line.trim() == TABLE) {
+        if text.lines().any(|line| line.trim() == url_line) {
+            return Ok(file);
+        }
+        bail!(
+            "{} already has {TABLE} with another URL, so it was not changed. {}",
+            file.display(),
+            by_hand()
+        );
+    }
+
+    if !text.is_empty() {
+        if !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push('\n');
+    }
+    text.push_str(&format!("{TABLE}\n{url_line}\n"));
+
+    if let Some(parent) = file.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("cannot create {}", parent.display()))?;
+    }
+    std::fs::write(&file, text).with_context(|| format!("cannot write {}", file.display()))?;
+    Ok(file)
+}
+
 fn mcp(ctx: &Ctx, agent: Option<Agent>, dir: &Path) -> Result<()> {
     let Some(agent) = agent.or_else(|| detect_agent(|key| std::env::var(key).ok())) else {
         bail!(
             "could not detect the coding agent. Pass --agent with one of: claude-code, cursor, \
-vscode"
+vscode, codex. Another agent can add the remote HTTP MCP server {MCP_URL} its own way"
         );
     };
     let file = install_mcp(dir, agent)?;
@@ -795,8 +847,13 @@ vscode"
             "url": MCP_URL,
         }));
     }
+    let trust = if agent == Agent::Codex {
+        " Codex reads it only in a trusted project."
+    } else {
+        ""
+    };
     output::success(&format!(
-        "MailerSend MCP added for {} in {}. It asks you to log in on first use.",
+        "MailerSend MCP added for {} in {}. It asks you to log in on first use.{trust}",
         agent.label(),
         file.display()
     ));
@@ -1396,6 +1453,53 @@ mod tests {
     }
 
     #[test]
+    fn install_appends_the_server_to_the_codex_config_once() {
+        let dir = tmp_dir("mcp-codex");
+        let file = dir.join(".codex").join("config.toml");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(
+            &file,
+            "model = \"gpt-5\"\n[mcp_servers.sentry]\nurl = \"https://mcp.sentry.dev/mcp\"",
+        )
+        .unwrap();
+
+        assert_eq!(install_mcp(&dir, Agent::Codex).unwrap(), file);
+        install_mcp(&dir, Agent::Codex).unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            format!(
+                "model = \"gpt-5\"\n[mcp_servers.sentry]\nurl = \"https://mcp.sentry.dev/mcp\"\n\n\
+[mcp_servers.mailersend]\nurl = \"{MCP_URL}\"\n"
+            )
+        );
+    }
+
+    #[test]
+    fn install_creates_the_codex_config_and_leaves_another_mailersend_url_alone() {
+        let fresh = tmp_dir("mcp-codex-new");
+        let file = install_mcp(&fresh, Agent::Codex).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            format!("[mcp_servers.mailersend]\nurl = \"{MCP_URL}\"\n")
+        );
+
+        let other = tmp_dir("mcp-codex-other");
+        let file = other.join(".codex").join("config.toml");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let text = "[mcp_servers.mailersend]\nurl = \"http://localhost:8787/mcp\"\n";
+        std::fs::write(&file, text).unwrap();
+
+        let err = install_mcp(&other, Agent::Codex).unwrap_err().to_string();
+
+        assert!(
+            err.contains("another URL") && err.contains(MCP_URL),
+            "{err}"
+        );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+    }
+
+    #[test]
     fn install_keeps_the_other_servers_and_replaces_an_old_entry() {
         let dir = tmp_dir("mcp-merge");
         std::fs::write(
@@ -1464,7 +1568,7 @@ mod tests {
         };
         let err = res.unwrap_err().to_string();
         assert!(err.contains("--agent"), "{err}");
-        for choice in ["claude-code", "cursor", "vscode"] {
+        for choice in ["claude-code", "cursor", "vscode", "codex", MCP_URL] {
             assert!(err.contains(choice), "{err}");
         }
         assert!(std::fs::read_dir(&dir).unwrap().next().is_none());
