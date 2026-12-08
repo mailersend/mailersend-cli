@@ -977,9 +977,9 @@ mailersend setup mcp --agent cursor
 - `setup step` uses the run code saved at sign in. A report that fails is only a warning and the command still succeeds, so the setup carries on.
 - `setup test-email` always sends to the address of the signed in user. There is no flag for another recipient.
 - `setup plan` only prints a link. Nothing is bought until the customer confirms on the billing page. The plan is `hobby`, `starter` or `professional`, the interval `month` or `year`.
-- `setup mcp` detects the agent from the terminal it runs in and writes `.mcp.json`, `.cursor/mcp.json` or `.vscode/mcp.json` in the current folder. Other servers in the file stay as they are. No credentials are written: the MCP server asks you to log in on first use.
+- `setup mcp` detects the agent from the terminal it runs in and writes `.mcp.json`, `.cursor/mcp.json` or `.vscode/mcp.json` in the current folder. Codex can't be detected: `--agent codex` writes `.codex/config.toml`, which Codex reads only in a trusted project. Other servers in the file stay as they are. No credentials are written: the MCP server asks you to log in on first use.
 
-`--save-to` on `token create` and `smtp create` keeps new credentials out of the agent chat: the value goes to the file only, also with `--json` and `--verbose`. An existing variable in the file is replaced and every other line stays as it is. A new file is created readable only by you. The CLI warns when the file is not ignored by git.
+`--save-to` on `token create` and `smtp create` keeps new credentials out of the agent chat: the value goes to the file only, also with `--json` and `--verbose`. An existing variable in the file is replaced and every other line stays as it is. A new file is created readable only by you. A byte-order mark and CRLF line endings are kept. The CLI warns when the file is not ignored by git, and refuses before it creates anything when git already tracks the file or the file isn't UTF-8.
 
 ## Domain name resolution
 
