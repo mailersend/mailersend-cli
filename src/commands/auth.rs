@@ -62,7 +62,9 @@ pub fn run(ctx: &Ctx, cmd: Cmd) -> Result<()> {
             if setup_code.is_empty() {
                 login(ctx, method, token)
             } else {
-                setup_login_with(ctx, &setup_code, |run_code| {
+                let agent = crate::commands::setup::detect_agent(|key| std::env::var(key).ok())
+                    .map(|agent| agent.name());
+                setup_login_with(ctx, &setup_code, agent.as_deref(), |run_code| {
                     device_login(run_code, Duration::from_secs(1))
                 })
             }
@@ -331,13 +333,15 @@ fn oauth_error(body: &Value) -> String {
 
 /// Signs in with the one-time setup code from the dashboard prompt. `approve`
 /// signs in with an approval in the browser, given the run code, when the
-/// claim brings no sign-in code.
+/// claim brings no sign-in code. `agent` is the agent the CLI runs in, which
+/// the dashboard tracks.
 fn setup_login_with(
     ctx: &Ctx,
     code: &str,
+    agent: Option<&str>,
     approve: impl FnOnce(Option<&str>) -> Result<config::Profile>,
 ) -> Result<()> {
-    let claim = claim_setup_code(code)?;
+    let claim = claim_setup_code(code, agent)?;
     let sign_in_code = jstr(&claim, "sign_in_code");
 
     let run_code = Some(jstr(&claim, "run_code")).filter(|s| !s.is_empty());
@@ -402,8 +406,12 @@ fn profile_name(ctx: &Ctx) -> String {
 
 /// Claims the setup code. It works once: whatever happens after this call,
 /// the customer needs a new prompt to try again.
-fn claim_setup_code(code: &str) -> Result<Value> {
+fn claim_setup_code(code: &str, agent: Option<&str>) -> Result<Value> {
     let url = config::setup_claim_url();
+    let mut body = json!({ "code": code });
+    if let Some(agent) = agent {
+        body["agent"] = json!(agent);
+    }
     let resp = crate::http::agent(&url)
         .post(&url)
         .set("Accept", "application/json")
@@ -411,7 +419,7 @@ fn claim_setup_code(code: &str) -> Result<Value> {
             "User-Agent",
             &format!("mailersend-cli/{}", crate::cli::VERSION),
         )
-        .send_json(json!({ "code": code }));
+        .send_json(body);
 
     match resp {
         Ok(r) => r
@@ -832,11 +840,20 @@ Ask the customer to copy a new prompt from the MailerSend dashboard.";
         code: &str,
         approve: impl FnOnce(Option<&str>) -> Result<config::Profile>,
     ) -> (Result<()>, config::Config, Vec<Captured>) {
+        run_setup_login_in(mock, code, None, approve)
+    }
+
+    fn run_setup_login_in(
+        mock: Mock,
+        code: &str,
+        agent: Option<&str>,
+        approve: impl FnOnce(Option<&str>) -> Result<config::Profile>,
+    ) -> (Result<()>, config::Config, Vec<Captured>) {
         let base = mock.base.clone();
         let (res, cfg) = with_config_dir(|| {
             std::env::set_var("MAILERSEND_APP_BASE_URL", &base);
             std::env::set_var("MAILERSEND_API_BASE_URL", &base);
-            let res = setup_login_with(&ctx(false), code, approve);
+            let res = setup_login_with(&ctx(false), code, agent, approve);
             std::env::remove_var("MAILERSEND_APP_BASE_URL");
             std::env::remove_var("MAILERSEND_API_BASE_URL");
             (res, config::load().unwrap())
@@ -885,6 +902,19 @@ Ask the customer to copy a new prompt from the MailerSend dashboard.";
         );
         assert_eq!(form["client_id"], config::OAUTH_CLIENT_ID);
         assert_eq!(form["sign_in_code"], "mssi_once");
+    }
+
+    #[test]
+    fn setup_login_sends_the_agent_it_runs_in_with_the_claim() {
+        let mock = setup_mock(true, "owner@example.com", Some("acc123"));
+
+        let (res, _, reqs) = run_setup_login_in(mock, "mss_good", Some("claude-code"), no_browser);
+
+        res.unwrap();
+        assert_eq!(
+            reqs[0].json(),
+            json!({"code": "mss_good", "agent": "claude-code"})
+        );
     }
 
     #[test]
