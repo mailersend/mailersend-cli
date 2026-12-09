@@ -1,6 +1,6 @@
 [package]
 name = "mailersend"
-version = "3.4.0"
+version = "3.5.0"
 edition = "2021"
 description = "Command-line interface for the MailerSend API"
 homepage = "https://github.com/mailersend/mailersend-cli"
