@@ -679,7 +679,7 @@ fn test_email(
 // ----------------------------------------------------------------- mcp
 
 #[derive(Clone, Copy, Debug, PartialEq, ValueEnum)]
-enum Agent {
+pub(crate) enum Agent {
     #[value(name = "claude-code")]
     ClaudeCode,
     Cursor,
@@ -689,6 +689,13 @@ enum Agent {
 }
 
 impl Agent {
+    /// The name `--agent` takes, f.e. `claude-code`.
+    pub(crate) fn name(self) -> String {
+        self.to_possible_value()
+            .map(|v| v.get_name().to_string())
+            .unwrap_or_default()
+    }
+
     fn label(self) -> &'static str {
         match self {
             Agent::ClaudeCode => "Claude Code",
@@ -701,7 +708,7 @@ impl Agent {
 
 /// The agent the command runs in, from the env variables agents set in their
 /// terminals. An agent wins over the editor it runs in.
-fn detect_agent(env: impl Fn(&str) -> Option<String>) -> Option<Agent> {
+pub(crate) fn detect_agent(env: impl Fn(&str) -> Option<String>) -> Option<Agent> {
     let set = |key: &str| env(key).is_some_and(|v| !v.is_empty());
     if set("CLAUDECODE") {
         Some(Agent::ClaudeCode)
@@ -1421,6 +1428,14 @@ mod tests {
         assert_eq!(detect_agent(cursor_agent), Some(Agent::Cursor));
         assert_eq!(detect_agent(vscode), Some(Agent::VsCode));
         assert_eq!(detect_agent(plain), None);
+    }
+
+    #[test]
+    fn agent_names_match_the_agent_option() {
+        assert_eq!(Agent::ClaudeCode.name(), "claude-code");
+        assert_eq!(Agent::Cursor.name(), "cursor");
+        assert_eq!(Agent::VsCode.name(), "vscode");
+        assert_eq!(Agent::Codex.name(), "codex");
     }
 
     fn read_json(path: &Path) -> Value {
